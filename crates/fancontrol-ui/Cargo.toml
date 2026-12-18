@@ -18,14 +18,14 @@ egui_plot = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tray-icon = { version = "0.26.0", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false }
 ureq = "3.4.0"
 rust-i18n = "4"
 sys-locale = "0.3"
 bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Registry",
