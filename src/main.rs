@@ -865,37 +865,53 @@ fn run_test_duty(
         .find(|c| c.id.as_str() == control);
     let rpm_id = ctrl_meta.and_then(|c| c.rpm_sensor);
 
-    let baseline_duty = reg.get_duty(&cid)?;
+    let baseline_duty = reg.get_duty(&cid).ok();
     let baseline_rpm = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
 
     println!("test-duty on {control}");
-    println!("  baseline duty={baseline_duty}%  rpm={baseline_rpm:?}");
-    println!("  will set {percent}% for {hold_ms}ms then restore {baseline_duty}%");
+    match baseline_duty {
+        Some(b) => {
+            println!("  baseline duty={b}%  rpm={baseline_rpm:?}");
+            println!("  will set {percent}% for {hold_ms}ms then restore {b}%");
+        }
+        None => {
+            println!("  baseline duty=auto (BIOS)  rpm={baseline_rpm:?}");
+            println!("  will set {percent}% for {hold_ms}ms then restore BIOS auto");
+        }
+    }
     eprintln!("WARNING: real PWM write in 2s - Ctrl+C to abort…");
     thread::sleep(Duration::from_secs(2));
 
     reg.set_duty(&cid, percent)?;
     // NCT668x PWM-out register can lag one EC poll after a command write.
     thread::sleep(Duration::from_millis(100));
-    let after = reg.get_duty(&cid)?;
-    println!("  applied duty={after}% (target {percent}%)");
+    let after = reg.get_duty(&cid).ok();
+    println!("  applied duty={after:?}% (target {percent}%)");
 
     let steps = (hold_ms / 500).max(1);
     for i in 0..steps {
         thread::sleep(Duration::from_millis(500));
-        let d = reg.get_duty(&cid).unwrap_or(0);
+        let d = reg.get_duty(&cid).ok();
         let rpm = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
-        println!("  hold {i}: duty={d}% rpm={rpm:?}");
+        println!("  hold {i}: duty={d:?}% rpm={rpm:?}");
     }
 
-    println!("  restoring baseline {baseline_duty}%…");
-    reg.set_duty(&cid, baseline_duty)?;
-    thread::sleep(Duration::from_millis(500));
-    let restored = reg.get_duty(&cid)?;
-    let rpm_restored = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
-    println!("  restored duty={restored}% rpm={rpm_restored:?}");
-    if restored != baseline_duty {
-        eprintln!("warn: restored duty {restored}% != baseline {baseline_duty}%");
+    if let Some(b) = baseline_duty {
+        println!("  restoring baseline {b}%…");
+        reg.set_duty(&cid, b)?;
+        thread::sleep(Duration::from_millis(500));
+        let restored = reg.get_duty(&cid).ok();
+        let rpm_restored = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
+        println!("  restored duty={restored:?}% rpm={rpm_restored:?}");
+        if restored != Some(b) {
+            eprintln!("warn: restored duty {restored:?}% != baseline {b}%");
+        }
+    } else {
+        println!("  restoring BIOS auto…");
+        reg.restore_all();
+        thread::sleep(Duration::from_millis(500));
+        let rpm_restored = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
+        println!("  restored BIOS auto  rpm={rpm_restored:?}");
     }
     Ok(())
 }

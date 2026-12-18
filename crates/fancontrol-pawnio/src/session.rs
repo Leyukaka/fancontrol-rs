@@ -55,6 +55,7 @@ fn embedded_module(name: &str) -> Result<&'static [u8], String> {
         "IntelMSR" | "intelmsr" => Ok(include_bytes!("../modules/IntelMSR.bin")),
         "SmbusPIIX4" | "smbuspiix4" => Ok(include_bytes!("../modules/SmbusPIIX4.bin")),
         "SmbusI801" | "smbusi801" => Ok(include_bytes!("../modules/SmbusI801.bin")),
+        "IsaBridgeEC" | "isabridgeec" => Ok(include_bytes!("../modules/IsaBridgeEC.bin")),
         other => Err(format!("unknown embedded module: {other}")),
     }
 }
@@ -79,5 +80,6 @@ mod tests {
     fn embedded_smbus_modules_non_empty() {
         assert!(embedded_module("SmbusPIIX4").unwrap().len() > 100);
         assert!(embedded_module("SmbusI801").unwrap().len() > 100);
+        assert!(embedded_module("IsaBridgeEC").unwrap().len() > 100);
     }
 }

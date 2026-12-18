@@ -21,7 +21,7 @@ We use **[PawnIO](https://pawnio.eu/)** as the sole privileged hardware access l
 | Batch HWM sample (`sample_all`) | **Done** |
 | PWM write (duty %) | **Done** for validated channels; write-gated at product layer |
 | Banked NCT (Nuvoton NCT679x-class) | **Validated** on ASUS ROG STRIX B550-A (`0xD4`) reads+PWM; other boards uncertified - see `docs/SUPPORTED_HARDWARE.md` |
-| Broader chip productization (ITE IT87, more NCT ids) | **Experimental / detect-only** until board-certified |
+| ITE IT87xx / IT86xx + Gigabyte secondary EC (`IsaBridgeEC`) | **Validated** on Gigabyte TRX50 AERO D (`IT8689E` @ `0x2E` + `IT87952E` @ `0x4E`); other ITE boards experimental |
 
 ### Validated paths (owner / reference)
 
@@ -43,7 +43,7 @@ If a control's curve finds no CPU-like reading, it keeps its last duty for up to
 
 ### Hand-back to firmware
 
-Before the first manual write to a control, the backend saves the firmware state of that header (banked NCT: mode + PWM command bytes; NCT668x: PWM command). `ControlProvider::restore_auto` / `ProviderRegistry::restore_all` write it back (NCT668x always clears the manual bit, since an earlier run killed without restoring may have left it set), returning every touched header to BIOS SmartFan, and the registry then refuses further writes. Triggers:
+Before the first manual write to a control, the backend saves the firmware state of that header (banked NCT: mode + PWM command bytes; NCT668x: PWM command; ITE IT87xx: main-control bit + PWM ctrl/ext bytes + Gigabyte secondary-EC enable bit via `IsaBridgeEC`). `ControlProvider::restore_auto` / `ProviderRegistry::restore_all` write it back (NCT668x always clears the manual bit, since an earlier run killed without restoring may have left it set), returning every touched header to BIOS SmartFan, and the registry then refuses further writes. Triggers:
 
 - UI: normal exit (tray **Exit**, `on_exit`), before the UAC relaunch exits the non-elevated process, and on a panic in the UI / poll / write threads.
 - CLI `run --apply` and `test-duty`: end of command, error return, and Ctrl+C / console close.

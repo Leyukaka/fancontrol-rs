@@ -1,11 +1,13 @@
-//! Unified Super I/O device handle (banked NCT + EC NCT668x).
+//! Unified Super I/O device handle (banked NCT + EC NCT668x + ITE IT87xx).
 
+use crate::it87::It87Device;
 use crate::nct668::{HwmSample, Nct668Device};
 use crate::superio::{DetectedChip, NctBankedDevice, TempSource};
 
 pub enum SuperIoDevice {
     Banked(NctBankedDevice),
     Nct668(Nct668Device),
+    It87(It87Device),
 }
 
 impl SuperIoDevice {
@@ -17,6 +19,9 @@ impl SuperIoDevice {
             crate::superio::SuperIoChip::Nct668x { .. } => {
                 Nct668Device::try_open(detected).map(Self::Nct668)
             }
+            crate::superio::SuperIoChip::It87 { .. } => {
+                It87Device::try_open(detected).map(Self::It87)
+            }
             _ => Err(format!("no HWM driver for chip {}", detected.chip.name())),
         }
     }
@@ -25,6 +30,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(d) => d.hwm_address(),
             Self::Nct668(d) => d.hwm_address(),
+            Self::It87(d) => d.hwm_address(),
         }
     }
 
@@ -32,6 +38,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(_) => "banked",
             Self::Nct668(d) => d.layout_label(),
+            Self::It87(d) => d.kind_label(),
         }
     }
 
@@ -39,6 +46,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(d) => d.fan_count(),
             Self::Nct668(d) => d.fan_count(),
+            Self::It87(d) => d.fan_count(),
         }
     }
 
@@ -51,6 +59,7 @@ impl SuperIoDevice {
                 .into_iter()
                 .map(|(slot, _)| (slot, d.rpm_index_for_control(slot)))
                 .collect(),
+            Self::It87(d) => (0..d.control_count()).map(|i| (i, Some(i))).collect(),
         }
     }
 
@@ -58,6 +67,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(d) => d.temp_sources(),
             Self::Nct668(d) => d.temp_sources(),
+            Self::It87(d) => d.temp_sources(),
         }
     }
 
@@ -79,6 +89,14 @@ impl SuperIoDevice {
                 }
                 Err(format!("unknown temp {name}"))
             }
+            Self::It87(d) => {
+                for ts in d.temp_sources() {
+                    if ts.name == name {
+                        return d.read_temp_c(ts.reg);
+                    }
+                }
+                Err(format!("unknown temp {name}"))
+            }
         }
     }
 
@@ -86,6 +104,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(d) => d.read_fan_rpm(index),
             Self::Nct668(d) => d.read_fan_rpm(index),
+            Self::It87(d) => d.read_fan_rpm(index),
         }
     }
 
@@ -93,6 +112,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(d) => d.read_duty_percent(control_slot),
             Self::Nct668(d) => d.read_duty_percent(control_slot),
+            Self::It87(d) => d.read_duty_percent(control_slot),
         }
     }
 
@@ -100,6 +120,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(d) => d.set_duty_percent(control_slot, percent),
             Self::Nct668(d) => d.set_duty_percent(control_slot, percent),
+            Self::It87(d) => d.set_duty_percent(control_slot, percent),
         }
     }
 
@@ -108,6 +129,7 @@ impl SuperIoDevice {
         match self {
             Self::Banked(d) => d.restore_auto(),
             Self::Nct668(d) => d.restore_auto(),
+            Self::It87(d) => d.restore_auto(),
         }
     }
 
@@ -116,6 +138,7 @@ impl SuperIoDevice {
         match self {
             Self::Nct668(d) => d.sample_all(),
             Self::Banked(d) => d.sample_all(),
+            Self::It87(d) => d.sample_all(),
         }
     }
 }

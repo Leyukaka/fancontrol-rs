@@ -41,6 +41,7 @@ Vendored PawnIO modules (e.g. `LpcIO.bin`, `AMDFamily17.bin`) ship under `crates
 |---------------|--------------|----------|-----|-----------------|------|
 | Maintainer board (NCT668x) | Nuvoton **NCT6687D-class** EC | `0xD5` / `0x92` | `0x0A20` @ `0x4E` | Temps, fans, **PWM write** (ctrl0-3) | 2026-07-24 |
 | **ASUS ROG STRIX B550-A GAMING** | Banked NCT (**NCT6798D-class**) | `0xD4` / `0x2B` | `0x0290` @ `0x2E` | Temps, fans, **PWM write**; curve temp fallback | 2026-07-29 |
+| **Gigabyte TRX50 AERO D** | Dual ITE (**IT8689E** + **IT87952E** + Gigabyte EC) | `0x8689` v2 / `0x8695` v1 | `0x0A40` @ `0x2E` / `0x0A60` @ `0x4E` | Temps, fans, **PWM write** on both chips + `IsaBridgeEC` handoff & BIOS restore | 2026-12-18 |
 
 ## Need reports (help certify)
 
@@ -63,7 +64,7 @@ These are **high value** for expanding the certified list. Code may already rout
 | **ctrl0-ctrl3** (NCT668x) | Fan duty | **Validated** | Reliable control path on validated board. |
 | **Higher control indices** (NCT668x) | Fan duty | **Experimental / DR path** | Direct-register style path; less trusted than ctrl0-3. Validate carefully before relying on it. |
 | **Banked Nuvoton NCT** (classic Super I/O HWM) | Temps, fans, PWM | **Validated** (reads + writes on ROG B550-A) | ASUS **ROG STRIX B550-A GAMING**: id `0xD4` rev `0x2B`, HWM `0x0290`, slot `@0x2E`. Temps named `CPUTIN` / `PECI_0` (not `temp.CPU`). Curve binding falls back if profile still points at `pawnio.0.temp.CPU`. Some fan channels may be noise (e.g. fan6 absurd RPM). |
-| **ITE IT87** / other banked layouts | Detect / sensors | **Experimental** (needs reports) | Detection helpers exist; not certified on maintainer hardware. |
+| **ITE IT87xx / IT86xx** (e.g. IT8689E, IT87952E) | Temps, fans, PWM | **Validated** (Gigabyte TRX50 AERO D; other ITE boards experimental) | Primary `IT8689E` (`0x7F` software PWM mode) + secondary `IT87952E` with Gigabyte EC handoff via PawnIO `IsaBridgeEC`. BIOS SmartGuardian auto mode reports `duty n/a` until controlled; firmware state restored on exit. |
 | **Any other Super I/O board** | - | **Should work - not certified until reported** | Open a hardware report with logs. |
 | **Host: GPU** (`nvidia-smi` multi-metric) | Temp core/memory, power W, util %, clocks, fan %, VRAM | **Read-only** | Fixed paths; UI GPU panel. **Hot Spot not available** via smi (would need NvAPI). No GPU fan curve writes. |
 | **Host: CPU package power** (PawnIO MSR) | `host.cpu.power.package` (W); Intel also `host.cpu.power.limit`, `host.ram.power` when RAPL exposes them | **Read-only** | **AMD** Zen 17h-1Ah: `AMDFamily17`. **Intel**: `IntelMSR` RAPL (package energy, power-info limit, DRAM energy). ΔE/Δt → W. Elevated PawnIO. AMD has no package-limit/DRAM MSR in that module - those ids stay omitted on AMD. |

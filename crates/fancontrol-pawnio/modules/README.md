@@ -10,9 +10,10 @@ Official signed builds from [namazso/PawnIO.Modules](https://github.com/namazso/
 | `IntelMSR.bin` | 0.2.9 | `5bfda87500160076158befc77300f81a388d72b11df2c794a3939ebe66777098` | Intel RAPL MSR - package energy / power info / DRAM energy, read-only |
 | `SmbusPIIX4.bin` | 0.2.12 | `91f9b4b1c39e3d399ce48477a89d8f6bd3e58a2241064a4daec3a1513dff56e5` | AMD chipset SMBus controller (`ioctl_smbus_xfer`) - DDR5 DIMM temperature, read-only |
 | `SmbusI801.bin` | 0.2.9 | `c561fd4a2669ec4e52676fdc6905f54edf70c7308efc93b4126ad644ac00a319` | Intel chipset SMBus controller (`ioctl_smbus_xfer`) - DDR5 DIMM temperature, read-only |
+| `IsaBridgeEC.bin` | 0.2.12 | `2c5ec9d09ba42c980c917f83f528e9643ceee386c84ffa8765c521cd1bbba304` | ISA-bridge Super I/O MMIO - Gigabyte secondary ITE EC (`IT8790E`/`IT8792E`/`IT87952E`) fan-control handoff |
 | `COPYING` | 0.2.9 | | LGPL-2.1 license from upstream. Identical in 0.2.12. |
 
-`IntelMSR.bin`, `AMDFamily17.bin`, and `SmbusI801.bin` stay at **0.2.9** so this tree does not pick up the 0.2.12 MSR write allowlist (`IA32_TEMPERATURE_TARGET`, turbo/uncore ratio limits, prefetcher and AMD cache-config MSRs) or the `SmbusI801` MMIO map until those are needed. `LpcIO.bin` and `SmbusPIIX4.bin` are **0.2.12**.
+`IntelMSR.bin`, `AMDFamily17.bin`, and `SmbusI801.bin` stay at **0.2.9** so this tree does not pick up the 0.2.12 MSR write allowlist (`IA32_TEMPERATURE_TARGET`, turbo/uncore ratio limits, prefetcher and AMD cache-config MSRs) or the `SmbusI801` MMIO map until those are needed. `LpcIO.bin`, `SmbusPIIX4.bin`, and `IsaBridgeEC.bin` are **0.2.12**.
 
 See [docs/DIMM_TEMP.md](../../../docs/DIMM_TEMP.md) for the SMBus DIMM-temperature feature built on `SmbusPIIX4`/`SmbusI801`.
 
