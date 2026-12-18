@@ -69,7 +69,7 @@ impl HidDevice {
         let len = buf.len() as u32;
         // SAFETY: buffer is valid for `buf.len()` bytes for the duration of the call.
         let ok = unsafe { HidD_GetFeature(self.handle, buf.as_mut_ptr().cast(), len) };
-        if ok {
+        if ok != 0 {
             Ok(buf)
         } else {
             Err(last_error(&format!("get feature 0x{report_id:02X}")))
@@ -84,7 +84,7 @@ impl HidDevice {
         let len = report.len() as u32;
         // SAFETY: buffer is valid for `report.len()` bytes for the duration of the call.
         let ok = unsafe { HidD_SetFeature(self.handle, report.as_ptr().cast(), len) };
-        if ok {
+        if ok != 0 {
             Ok(())
         } else {
             Err(last_error(&format!("set feature 0x{:02X}", report[0])))
@@ -165,7 +165,7 @@ fn describe(path: &str) -> Option<HidDeviceInfo> {
         VersionNumber: 0,
     };
     // SAFETY: valid handle and out struct with Size set.
-    if unsafe { HidD_GetAttributes(handle, &mut attrs) } {
+    if unsafe { HidD_GetAttributes(handle, &mut attrs) } != 0 {
         info.vid = attrs.VendorID;
         info.pid = attrs.ProductID;
         info.version = attrs.VersionNumber;
@@ -176,7 +176,7 @@ fn describe(path: &str) -> Option<HidDeviceInfo> {
 
     let mut preparsed: PHIDP_PREPARSED_DATA = 0;
     // SAFETY: valid handle and out pointer; freed below on success.
-    if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } {
+    if unsafe { HidD_GetPreparsedData(handle, &mut preparsed) } != 0 {
         let mut caps = HIDP_CAPS::default();
         // SAFETY: preparsed data is valid until HidD_FreePreparsedData.
         if unsafe { HidP_GetCaps(preparsed, &mut caps) } == HIDP_STATUS_SUCCESS {
@@ -194,14 +194,15 @@ fn describe(path: &str) -> Option<HidDeviceInfo> {
     Some(info)
 }
 
-type StringFn = unsafe extern "system" fn(HANDLE, *mut core::ffi::c_void, u32) -> bool;
+// `windows-sys` 0.101 returns Win32 `BOOLEAN` as `u8` (nonzero is success).
+type StringFn = unsafe extern "system" fn(HANDLE, *mut core::ffi::c_void, u32) -> u8;
 
 fn read_string(handle: HANDLE, f: StringFn) -> Option<String> {
     // USB string descriptors are at most 126 UTF-16 units.
     let mut buf = [0u16; 128];
     // SAFETY: buffer valid for its byte size.
     let ok = unsafe { f(handle, buf.as_mut_ptr().cast(), size_of_val(&buf) as u32) };
-    if !ok {
+    if ok == 0 {
         return None;
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
