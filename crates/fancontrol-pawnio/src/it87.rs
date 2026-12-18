@@ -9,7 +9,7 @@ use crate::lpcio::LpcIo;
 use crate::mutex_isa::IsaBusGuard;
 use crate::nct668::HwmSample;
 use crate::superio::{DetectedChip, SuperIoChip, TempSource};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const ADDR_OFF: u16 = 0x05;
@@ -132,10 +132,13 @@ pub struct It87Device {
     profile: ChipProfile,
     has_16bit_fan_counter: bool,
     fans_disabled: Vec<bool>,
-    duties: Mutex<Vec<u8>>,
     initial: Mutex<Vec<Option<SavedPwmState>>>,
-    /// Optional Gigabyte secondary-chip EC controller (`0x4E` IT8790E/IT8792E/IT87952E).
-    gigabyte_ec: Option<GigabyteEc>,
+    /// True when this is a secondary `0x4E` chip (`IT8790E`/`IT8792E`/`IT87952E`)
+    /// with SMFI active, where Gigabyte's EC may override PWM writes.
+    gigabyte_ec_candidate: bool,
+    /// Opened lazily on the first PWM write so read-only sessions never touch
+    /// ISA-bridge MMIO decode state.
+    gigabyte_ec: OnceLock<Option<GigabyteEc>>,
 }
 
 impl It87Device {
@@ -152,7 +155,7 @@ impl It87Device {
 
         let profile = chip_profile(chip_id);
         let lpc = LpcIo::open()?;
-        let gigabyte_ec = {
+        let gigabyte_ec_candidate = {
             let _g = IsaBusGuard::acquire(Duration::from_millis(200));
             lpc.setup_ite_hwm_bars(detected.slot, detected.register_port)?;
             lpc.read_port(hwm + ADDR_OFF).map_err(|e| {
@@ -161,21 +164,9 @@ impl It87Device {
                     hwm + ADDR_OFF
                 )
             })?;
-            if detected.register_port == 0x4E && matches!(chip_id, 0x8790 | 0x8733 | 0x8695) {
-                if lpc.check_ite_smfi_active() {
-                    match GigabyteEc::try_open() {
-                        Ok(ec) => Some(ec),
-                        Err(e) => {
-                            tracing::debug!(error = %e, "Gigabyte secondary EC unavailable");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            detected.register_port == 0x4E
+                && matches!(chip_id, 0x8790 | 0x8733 | 0x8695)
+                && lpc.check_ite_smfi_active()
         };
 
         let has_16bit_fan_counter =
@@ -189,9 +180,9 @@ impl It87Device {
             profile,
             has_16bit_fan_counter,
             fans_disabled: vec![false; profile.fan_count],
-            duties: Mutex::new(vec![0u8; profile.control_count]),
             initial: Mutex::new(vec![None; profile.control_count]),
-            gigabyte_ec,
+            gigabyte_ec_candidate,
+            gigabyte_ec: OnceLock::new(),
         };
 
         // Verify ITE vendor ID, EC configuration bit, and 16-bit fan enable mask.
@@ -459,9 +450,21 @@ impl It87Device {
         }
 
         let saved = initial[index].expect("saved above");
-        // Pause Gigabyte secondary-chip EC firmware so it stops overwriting PWM registers.
-        if let Some(ec) = &self.gigabyte_ec {
-            ec.set_enabled(false)?;
+        // Lazily open and pause Gigabyte secondary-chip EC firmware on first write
+        // so read-only probes never toggle ISA-bridge MMIO decode state.
+        if self.gigabyte_ec_candidate {
+            let ec = self
+                .gigabyte_ec
+                .get_or_init(|| match GigabyteEc::try_open() {
+                    Ok(ec) => Some(ec),
+                    Err(e) => {
+                        tracing::debug!(error = %e, "Gigabyte secondary EC unavailable");
+                        None
+                    }
+                });
+            if let Some(ec) = ec {
+                ec.set_enabled(false)?;
+            }
         }
         if index < 3 && !saved.output_mode_enabled {
             self.write_byte_unlocked(FAN_MAIN_CTRL_REG, fan_main_ctrl | (1 << index))?;
@@ -475,9 +478,6 @@ impl It87Device {
             self.write_byte_unlocked(self.profile.pwm_ctrl_regs[index], pwm >> 1)?;
         }
 
-        if let Ok(mut d) = self.duties.lock() {
-            d[index] = percent;
-        }
         Ok(())
     }
 
@@ -529,7 +529,7 @@ impl It87Device {
             }
         }
         if any_restored
-            && let Some(ec) = &self.gigabyte_ec
+            && let Some(Some(ec)) = self.gigabyte_ec.get()
             && let Err(e) = ec.restore()
         {
             first_err.get_or_insert(format!("gigabyte_ec: {e}"));
