@@ -8,6 +8,8 @@ mod cpu_power;
 mod device;
 mod dimm_temp;
 mod ffi;
+mod gigabyte_ec;
+mod it87;
 mod lpcio;
 mod mutex_isa;
 mod mutex_smbus;

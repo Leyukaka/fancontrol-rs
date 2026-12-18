@@ -64,6 +64,55 @@ impl LpcIo {
         Ok(())
     }
 
+    /// Enter ITE IT87xx config mode, discover BARs (must include EC/HWM LDN 0x04),
+    /// and exit config mode (primary port 0x2E only; 0x4E chips like IT8792/IT87952
+    /// must not receive the exit sequence or re-enter when already active).
+    pub fn setup_ite_hwm_bars(&self, slot: u8, register_port: u16) -> Result<(), String> {
+        self.select_slot(slot as u32)?;
+        let already_entered = register_port == 0x4E
+            && self
+                .superio_inw(0x20)
+                .is_ok_and(|id| id != 0 && id != 0xFFFF);
+        if !already_entered {
+            self.write_port(register_port, 0x87)?;
+            self.write_port(register_port, 0x01)?;
+            self.write_port(register_port, 0x55)?;
+            self.write_port(
+                register_port,
+                if register_port == 0x4E { 0xAA } else { 0x55 },
+            )?;
+        }
+        let exit_ite = || {
+            if register_port != 0x4E {
+                let _ = self.write_port(register_port, 0x02);
+                let _ = self.write_port(register_port + 1, 0x02);
+            }
+        };
+        if let Err(e) = self.find_bars() {
+            exit_ite();
+            return Err(format!("find_bars failed (HWM ports will be denied): {e}"));
+        }
+        exit_ite();
+        Ok(())
+    }
+
+    /// Check whether an ITE secondary chip at `0x4E` has LDN `0x0F` (SMFI) active
+    /// (reg `0x30` non-zero on two reads), indicating Gigabyte's secondary EC may
+    /// be running on it. Caller must hold `IsaBusGuard`.
+    pub fn check_ite_smfi_active(&self) -> bool {
+        let Ok(()) = self.select_ldn(0x0F) else {
+            return false;
+        };
+        let Ok(first) = self.superio_inb(0x30) else {
+            return false;
+        };
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let Ok(second) = self.superio_inb(0x30) else {
+            return false;
+        };
+        first == second && first != 0
+    }
+
     pub fn read_port(&self, port: u16) -> Result<u8, String> {
         let out = self.session.execute("ioctl_pio_inb", &[port as u64], 1)?;
         Ok(first_word(&out, "ioctl_pio_inb")? as u8)

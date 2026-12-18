@@ -36,6 +36,7 @@ pub enum SuperIoChip {
     },
     It87 {
         chip_id: u16,
+        version: u8,
     },
 }
 
@@ -51,7 +52,13 @@ impl SuperIoChip {
             SuperIoChip::Nct668x { id, revision } => {
                 format!("Nuvoton NCT668x id=0x{id:02X} rev=0x{revision:02X}")
             }
-            SuperIoChip::It87 { chip_id } => format!("ITE IT87xx chip=0x{chip_id:04X}"),
+            SuperIoChip::It87 { chip_id, version } => {
+                if let Some(model) = ite_chip_model(*chip_id) {
+                    format!("ITE {model} (0x{chip_id:04X} v{version})")
+                } else {
+                    format!("ITE IT87xx chip=0x{chip_id:04X} v{version}")
+                }
+            }
         }
     }
 
@@ -63,8 +70,44 @@ impl SuperIoChip {
         matches!(self, SuperIoChip::Nct668x { .. })
     }
 
+    pub fn supports_it87_hwm(&self) -> bool {
+        matches!(self, SuperIoChip::It87 { chip_id, .. } if ite_chip_model(*chip_id).is_some())
+    }
+
     pub fn has_hwm_driver(&self) -> bool {
-        self.supports_banked_hwm() || self.supports_nct668_ec()
+        self.supports_banked_hwm() || self.supports_nct668_ec() || self.supports_it87_hwm()
+    }
+}
+
+/// Known ITE Super I/O chip IDs (matching LibreHardwareMonitor `LpcIO.cs`).
+pub fn ite_chip_model(chip_id: u16) -> Option<&'static str> {
+    match chip_id {
+        0x8613 => Some("IT8613E"),
+        0x8620 => Some("IT8620E"),
+        0x8625 => Some("IT8625E"),
+        0x8628 => Some("IT8628E"),
+        0x8631 => Some("IT8631E"),
+        0x8638 => Some("IT8638E"),
+        0x8655 => Some("IT8655E"),
+        0x8665 => Some("IT8665E"),
+        0x8686 => Some("IT8686E"),
+        0x8688 => Some("IT8688E"),
+        0x8689 => Some("IT8689E"),
+        0x8695 => Some("IT87952E"),
+        0x8696 => Some("IT8696E"),
+        0x8705 => Some("IT8705F"),
+        0x8712 => Some("IT8712F"),
+        0x8716 => Some("IT8716F"),
+        0x8718 => Some("IT8718F"),
+        0x8720 => Some("IT8720F"),
+        0x8721 => Some("IT8721F"),
+        0x8726 => Some("IT8726F"),
+        0x8728 => Some("IT8728F"),
+        0x8733 => Some("IT8792E"),
+        0x8771 => Some("IT8771E"),
+        0x8772 => Some("IT8772E"),
+        0x8790 => Some("IT8790E"),
+        _ => None,
     }
 }
 
@@ -187,11 +230,11 @@ pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
             .superio_inb(CHIP_REVISION_REGISTER)
             .inspect_err(|_| exit_winbond(&lpc))?;
 
+        let mut unknown_winbond: Option<(u8, u8)> = None;
         if id != 0 && id != 0xFF {
             let chip = classify_winbond(id, revision);
-            let mut hwm = None;
-            let mut hwm_note = None;
             if chip.has_hwm_driver() {
+                let mut hwm_note = None;
                 let mut probe_errors = Vec::new();
                 if let Err(e) = lpc.find_bars() {
                     probe_errors.push(format!("find_bars: {e}"));
@@ -212,49 +255,93 @@ pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
                 {
                     let _ = lpc.superio_outb(NUVOTON_IO_SPACE_LOCK, cleared);
                 }
-                hwm = normalize_hwm_base(addr, verify);
+                let hwm = normalize_hwm_base(addr, verify);
                 if hwm.is_none() {
                     hwm_note = Some(hwm_reject_note(addr, verify, &probe_errors));
                 }
-            }
-            exit_winbond(&lpc);
+                exit_winbond(&lpc);
 
-            found.push(DetectedChip {
-                slot,
-                register_port: reg_port,
-                chip,
-                hwm_address: hwm,
-                hwm_note,
-            });
-            continue;
+                found.push(DetectedChip {
+                    slot,
+                    register_port: reg_port,
+                    chip,
+                    hwm_address: hwm,
+                    hwm_note,
+                });
+                continue;
+            }
+            // Unknown to Winbond/Nuvoton: fall through to ITE probe (ITE chips on
+            // Gigabyte boards often answer 0x20/0x21 before IT87 enter, e.g. 0x8689).
+            unknown_winbond = Some((id, revision));
         }
         exit_winbond(&lpc);
 
         // --- ITE IT87 enter ---
-        lpc.write_port(reg_port, 0x87)?;
-        lpc.write_port(reg_port, 0x01)?;
-        lpc.write_port(reg_port, 0x55)?;
-        lpc.write_port(reg_port, if reg_port == 0x4E { 0xAA } else { 0x55 })?;
+        // On 0x4E (e.g. IT8792E / IT87952E), read chip ID first: if already active
+        // (not 0x0000 / 0xFFFF), do not re-enter (re-entering corrupts IT8792 ID).
         let exit_ite = |lpc: &LpcIo| {
-            // Exit (primary port only)
+            // Exit (primary port 0x2E only; 0x4E secondary chips stay untouched)
             if reg_port != 0x4E {
                 let _ = lpc.write_port(reg_port, 0x02);
                 let _ = lpc.write_port(reg_port + 1, 0x02);
             }
         };
-        let chip_id = lpc
-            .superio_inw(CHIP_ID_REGISTER)
-            .inspect_err(|_| exit_ite(&lpc))?;
-        if chip_id != 0 && chip_id != 0xFFFF {
-            let _ = lpc.find_bars();
-            let _ = lpc.select_ldn(0x04);
-            let addr = lpc.superio_inw(BASE_ADDRESS_REGISTER).ok();
+        let pre_id = if reg_port == 0x4E {
+            lpc.superio_inw(CHIP_ID_REGISTER).ok()
+        } else {
+            None
+        };
+        let chip_id = match pre_id {
+            Some(id) if id != 0 && id != 0xFFFF => id,
+            _ => {
+                lpc.write_port(reg_port, 0x87)?;
+                lpc.write_port(reg_port, 0x01)?;
+                lpc.write_port(reg_port, 0x55)?;
+                lpc.write_port(reg_port, if reg_port == 0x4E { 0xAA } else { 0x55 })?;
+                lpc.superio_inw(CHIP_ID_REGISTER)
+                    .inspect_err(|_| exit_ite(&lpc))?
+            }
+        };
+        if ite_chip_model(chip_id).is_some() {
+            let mut probe_errors = Vec::new();
+            if let Err(e) = lpc.find_bars() {
+                probe_errors.push(format!("find_bars: {e}"));
+            }
+            if let Err(e) = lpc.select_ldn(0x04) {
+                probe_errors.push(format!("select_ldn: {e}"));
+            }
+            let addr = lpc
+                .superio_inw(BASE_ADDRESS_REGISTER)
+                .inspect_err(|_| exit_ite(&lpc))?;
+            thread::sleep(Duration::from_millis(1));
+            let verify = lpc
+                .superio_inw(BASE_ADDRESS_REGISTER)
+                .inspect_err(|_| exit_ite(&lpc))?;
+            let version = lpc.superio_inb(0x22).map(|v| v & 0x0F).unwrap_or(0);
             exit_ite(&lpc);
+
+            let hwm = normalize_hwm_base(addr, verify);
+            let hwm_note = hwm
+                .is_none()
+                .then(|| hwm_reject_note(addr, verify, &probe_errors));
             found.push(DetectedChip {
                 slot,
                 register_port: reg_port,
-                chip: SuperIoChip::It87 { chip_id },
-                hwm_address: addr.filter(|&a| a >= 0x100 && (a & 0xF007) == 0),
+                chip: SuperIoChip::It87 { chip_id, version },
+                hwm_address: hwm,
+                hwm_note,
+            });
+            continue;
+        }
+        if chip_id != 0 && chip_id != 0xFFFF {
+            exit_ite(&lpc);
+        }
+        if let Some((id, revision)) = unknown_winbond {
+            found.push(DetectedChip {
+                slot,
+                register_port: reg_port,
+                chip: SuperIoChip::Unknown { id, revision },
+                hwm_address: None,
                 hwm_note: None,
             });
         }
@@ -593,8 +680,21 @@ mod tests {
         assert!(matches!(unknown, SuperIoChip::Unknown { .. }));
         assert!(!io_space_lock_applies(&unknown, 0x0290, 0x0290));
 
-        let ite = SuperIoChip::It87 { chip_id: 0x8716 };
+        let ite = SuperIoChip::It87 {
+            chip_id: 0x8689,
+            version: 0,
+        };
         assert!(!io_space_lock_applies(&ite, 0x0290, 0x0290));
+        assert!(ite.supports_it87_hwm());
+        assert!(ite.has_hwm_driver());
+        assert_eq!(ite.name(), "ITE IT8689E (0x8689 v0)");
+
+        let ite2 = SuperIoChip::It87 {
+            chip_id: 0x8695,
+            version: 1,
+        };
+        assert!(ite2.supports_it87_hwm());
+        assert_eq!(ite2.name(), "ITE IT87952E (0x8695 v1)");
     }
 
     #[test]
