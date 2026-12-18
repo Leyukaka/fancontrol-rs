@@ -412,11 +412,11 @@ fn main() -> anyhow::Result<()> {
             Ok(chips) => {
                 for c in chips {
                     println!(
-                        "slot{} port=0x{:02X} chip={} hwm={:?}",
+                        "slot{} port=0x{:02X} chip={} hwm={}",
                         c.slot,
                         c.register_port,
                         c.chip.name(),
-                        c.hwm_address.map(|a| format!("0x{a:04X}"))
+                        c.hwm_report()
                     );
                 }
             }

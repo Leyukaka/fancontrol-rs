@@ -236,7 +236,11 @@ impl Nct668Device {
         let lpc = LpcIo::open()?;
         {
             let _g = IsaBusGuard::acquire(Duration::from_millis(200));
-            lpc.setup_nuvoton_hwm_bars(detected.slot, detected.register_port)?;
+            lpc.setup_nuvoton_hwm_bars(
+                detected.slot,
+                detected.register_port,
+                detected.chip.supports_banked_hwm(),
+            )?;
         }
 
         let mut dev = Self {

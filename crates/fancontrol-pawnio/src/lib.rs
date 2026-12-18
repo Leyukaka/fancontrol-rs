@@ -76,11 +76,11 @@ pub fn status_message() -> String {
         Ok(chips) => {
             for c in chips {
                 parts.push(format!(
-                    "Super I/O slot{} @0x{:02X}: {} hwm={:?}",
+                    "Super I/O slot{} @0x{:02X}: {} hwm={}",
                     c.slot,
                     c.register_port,
                     c.chip.name(),
-                    c.hwm_address.map(|a| format!("0x{a:04X}"))
+                    c.hwm_report()
                 ));
             }
         }

@@ -100,6 +100,65 @@ pub struct DetectedChip {
     pub register_port: u16,
     pub chip: SuperIoChip,
     pub hwm_address: Option<u16>,
+    /// Set when `hwm_address` is missing: raw `0x60`/`0x61` reads and config errors.
+    pub hwm_note: Option<String>,
+}
+
+impl DetectedChip {
+    /// Text after `hwm=` in detect / status lines.
+    pub fn hwm_report(&self) -> String {
+        match self.hwm_address {
+            Some(addr) => format!("Some(\"0x{addr:04X}\")"),
+            None => match &self.hwm_note {
+                Some(note) => format!("None ({note})"),
+                None => "None".to_string(),
+            },
+        }
+    }
+}
+
+/// Two reads of `0x60`/`0x61` must match. Low bits `0x05` mean the register
+/// holds the index port (`base + 5`); mask that back to the 8-byte HWM base.
+/// `0x0A25` on some MSI AM5 NCT668x boards is `0x0A20`.
+fn normalize_hwm_base(addr: u16, verify: u16) -> Option<u16> {
+    if addr != verify {
+        return None;
+    }
+    let addr = if (addr & 0x07) == 0x05 {
+        addr & 0xFFF8
+    } else {
+        addr
+    };
+    if addr >= 0x100 && (addr & 0xF007) == 0 {
+        Some(addr)
+    } else {
+        None
+    }
+}
+
+/// Reg `0x28` bit 4 is the HWM IO-space lock on banked NCT679x. NCT668x does
+/// not have that lock. Touch it only after both base reads agree, matching
+/// LibreHardwareMonitor.
+fn io_space_lock_applies(chip: &SuperIoChip, addr: u16, verify: u16) -> bool {
+    chip.supports_banked_hwm() && addr == verify
+}
+
+fn clear_io_space_lock_bit(options: u8) -> Option<u8> {
+    (options & 0x10 != 0).then_some(options & !0x10)
+}
+
+fn hwm_reject_note(addr: u16, verify: u16, errors: &[String]) -> String {
+    let reason = if addr != verify {
+        "mismatch"
+    } else {
+        "rejected"
+    };
+    let pair = format!("addr=0x{addr:04X} verify=0x{verify:04X} {reason}");
+    if errors.is_empty() {
+        pair
+    } else {
+        format!("{}; {pair}", errors.join("; "))
+    }
 }
 
 /// Detect Super I/O chips on both LPC slots (read-only config probes).
@@ -131,14 +190,14 @@ pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
         if id != 0 && id != 0xFF {
             let chip = classify_winbond(id, revision);
             let mut hwm = None;
+            let mut hwm_note = None;
             if chip.has_hwm_driver() {
-                let _ = lpc.find_bars();
-                let _ = lpc.select_ldn(WINBOND_NUVOTON_HWM_LDN);
-                // Disable IO space lock on NCT679x
-                if let Ok(options) = lpc.superio_inb(NUVOTON_IO_SPACE_LOCK)
-                    && options & 0x10 != 0
-                {
-                    let _ = lpc.superio_outb(NUVOTON_IO_SPACE_LOCK, options & !0x10);
+                let mut probe_errors = Vec::new();
+                if let Err(e) = lpc.find_bars() {
+                    probe_errors.push(format!("find_bars: {e}"));
+                }
+                if let Err(e) = lpc.select_ldn(WINBOND_NUVOTON_HWM_LDN) {
+                    probe_errors.push(format!("select_ldn: {e}"));
                 }
                 let addr = lpc
                     .superio_inw(BASE_ADDRESS_REGISTER)
@@ -147,8 +206,15 @@ pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
                 let verify = lpc
                     .superio_inw(BASE_ADDRESS_REGISTER)
                     .inspect_err(|_| exit_winbond(&lpc))?;
-                if addr == verify && addr >= 0x100 && (addr & 0xF007) == 0 {
-                    hwm = Some(addr);
+                if io_space_lock_applies(&chip, addr, verify)
+                    && let Ok(options) = lpc.superio_inb(NUVOTON_IO_SPACE_LOCK)
+                    && let Some(cleared) = clear_io_space_lock_bit(options)
+                {
+                    let _ = lpc.superio_outb(NUVOTON_IO_SPACE_LOCK, cleared);
+                }
+                hwm = normalize_hwm_base(addr, verify);
+                if hwm.is_none() {
+                    hwm_note = Some(hwm_reject_note(addr, verify, &probe_errors));
                 }
             }
             exit_winbond(&lpc);
@@ -158,6 +224,7 @@ pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
                 register_port: reg_port,
                 chip,
                 hwm_address: hwm,
+                hwm_note,
             });
             continue;
         }
@@ -188,6 +255,7 @@ pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
                 register_port: reg_port,
                 chip: SuperIoChip::It87 { chip_id },
                 hwm_address: addr.filter(|&a| a >= 0x100 && (a & 0xF007) == 0),
+                hwm_note: None,
             });
         }
     }
@@ -226,7 +294,11 @@ impl NctBankedDevice {
         {
             let _g = IsaBusGuard::acquire(Duration::from_millis(200));
             // Once only - select_slot again would clear BARs.
-            lpc.setup_nuvoton_hwm_bars(detected.slot, detected.register_port)?;
+            lpc.setup_nuvoton_hwm_bars(
+                detected.slot,
+                detected.register_port,
+                detected.chip.supports_banked_hwm(),
+            )?;
             // Smoke-test banked index/data ports
             lpc.read_port(hwm + ADDR_OFF).map_err(|e| {
                 format!(
@@ -452,4 +524,131 @@ pub struct TempSource {
     pub name: &'static str,
     pub reg: u16,
     pub half: Option<(u16, u8)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_hwm_base_accepts_aligned_and_index_port() {
+        let cases = [
+            (0x0A20, 0x0A20, Some(0x0A20)),
+            (0x0A25, 0x0A25, Some(0x0A20)),
+            (0x0105, 0x0105, Some(0x0100)),
+            (0x0A25, 0x0A20, None),
+            (0x0A20, 0x0A30, None),
+            (0x0000, 0x0000, None),
+            (0x0005, 0x0005, None),
+            (0x00A0, 0x00A0, None),
+            (0x0A21, 0x0A21, None),
+            (0xFFFF, 0xFFFF, None),
+            (0x1A20, 0x1A20, None),
+        ];
+        for (addr, verify, expected) in cases {
+            assert_eq!(
+                normalize_hwm_base(addr, verify),
+                expected,
+                "addr={addr:#06X} verify={verify:#06X}"
+            );
+        }
+    }
+
+    #[test]
+    fn io_space_lock_only_on_banked_nct_after_matching_reads() {
+        let nct668 = classify_winbond(0xD5, 0x92);
+        assert!(matches!(
+            nct668,
+            SuperIoChip::Nct668x {
+                id: 0xD5,
+                revision: 0x92
+            }
+        ));
+        assert!(!nct668.supports_banked_hwm());
+        assert!(!io_space_lock_applies(&nct668, 0x0A20, 0x0A20));
+        assert!(!io_space_lock_applies(&nct668, 0x0A25, 0x0A25));
+
+        let nct6686 = classify_winbond(0xD4, 0x40);
+        assert!(matches!(nct6686, SuperIoChip::Nct668x { .. }));
+        assert!(!io_space_lock_applies(&nct6686, 0x0A20, 0x0A20));
+
+        let nct6683 = classify_winbond(0xC7, 0x00);
+        assert!(matches!(nct6683, SuperIoChip::Nct668x { .. }));
+        assert!(!io_space_lock_applies(&nct6683, 0x0A20, 0x0A20));
+
+        let banked = classify_winbond(0xD8, 0x02);
+        assert!(banked.supports_banked_hwm());
+        assert!(io_space_lock_applies(&banked, 0x0290, 0x0290));
+        assert!(!io_space_lock_applies(&banked, 0x0290, 0x0280));
+        assert_eq!(clear_io_space_lock_bit(0x10), Some(0x00));
+        assert_eq!(clear_io_space_lock_bit(0x1A), Some(0x0A));
+        assert_eq!(clear_io_space_lock_bit(0x0F), None);
+
+        // 0xD4 outside the 6686/6687 revisions stays on the banked path.
+        let nct6796 = classify_winbond(0xD4, 0x23);
+        assert!(nct6796.supports_banked_hwm());
+        assert!(io_space_lock_applies(&nct6796, 0x0290, 0x0290));
+
+        let unknown = classify_winbond(0x01, 0x00);
+        assert!(matches!(unknown, SuperIoChip::Unknown { .. }));
+        assert!(!io_space_lock_applies(&unknown, 0x0290, 0x0290));
+
+        let ite = SuperIoChip::It87 { chip_id: 0x8716 };
+        assert!(!io_space_lock_applies(&ite, 0x0290, 0x0290));
+    }
+
+    #[test]
+    fn hwm_report_shows_raw_pair_when_base_is_rejected() {
+        assert_eq!(
+            hwm_reject_note(0x0A21, 0x0A21, &[]),
+            "addr=0x0A21 verify=0x0A21 rejected"
+        );
+        assert_eq!(
+            hwm_reject_note(
+                0x0A20,
+                0x0B20,
+                &["find_bars: no bars".into(), "select_ldn: denied".into()]
+            ),
+            "find_bars: no bars; select_ldn: denied; addr=0x0A20 verify=0x0B20 mismatch"
+        );
+
+        let rejected = DetectedChip {
+            slot: 1,
+            register_port: 0x4E,
+            chip: SuperIoChip::Nct668x {
+                id: 0xD5,
+                revision: 0x92,
+            },
+            hwm_address: None,
+            hwm_note: Some("find_bars: denied; addr=0x0000 verify=0x0000 rejected".into()),
+        };
+        assert_eq!(
+            rejected.hwm_report(),
+            "None (find_bars: denied; addr=0x0000 verify=0x0000 rejected)"
+        );
+
+        let ok = DetectedChip {
+            slot: 1,
+            register_port: 0x4E,
+            chip: SuperIoChip::Nct668x {
+                id: 0xD5,
+                revision: 0x92,
+            },
+            hwm_address: Some(0x0A20),
+            hwm_note: None,
+        };
+        assert_eq!(ok.hwm_report(), "Some(\"0x0A20\")");
+
+        let bare = DetectedChip {
+            slot: 0,
+            register_port: 0x2E,
+            chip: SuperIoChip::Unknown {
+                id: 0x01,
+                revision: 0x00,
+            },
+            hwm_address: None,
+            hwm_note: None,
+        };
+        assert_eq!(bare.hwm_report(), "None");
+    }
 }

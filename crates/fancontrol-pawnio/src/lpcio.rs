@@ -33,7 +33,15 @@ impl LpcIo {
 
     /// Enter Winbond/Nuvoton config, discover BARs (must include HWM), exit config.
     /// Leaves the session ready for PIO to the hardware-monitor region.
-    pub fn setup_nuvoton_hwm_bars(&self, slot: u8, register_port: u16) -> Result<(), String> {
+    ///
+    /// `clear_io_space_lock` is banked NCT679x only. NCT668x reg `0x28` is not
+    /// that lock; LibreHardwareMonitor does not write it on NCT668x.
+    pub fn setup_nuvoton_hwm_bars(
+        &self,
+        slot: u8,
+        register_port: u16,
+        clear_io_space_lock: bool,
+    ) -> Result<(), String> {
         self.select_slot(slot as u32)?;
         // Enter config mode
         self.write_port(register_port, 0x87)?;
@@ -43,9 +51,10 @@ impl LpcIo {
             let _ = self.write_port(register_port, 0xAA);
             return Err(format!("find_bars failed (HWM ports will be denied): {e}"));
         }
-        // Select HWM logical device + clear IO lock (best effort)
+        // Select HWM logical device. Clear the IO-space lock only for banked NCT679x.
         let _ = self.select_ldn(0x0B);
-        if let Ok(options) = self.superio_inb(0x28)
+        if clear_io_space_lock
+            && let Ok(options) = self.superio_inb(0x28)
             && options & 0x10 != 0
         {
             let _ = self.superio_outb(0x28, options & !0x10);

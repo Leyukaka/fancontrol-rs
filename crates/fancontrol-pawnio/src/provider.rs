@@ -107,11 +107,11 @@ impl PawnioProvider {
                 notes.push(dimm_temp_note);
                 for c in &chips {
                     notes.push(format!(
-                        "slot{} @0x{:02X}: {} hwm={:?}",
+                        "slot{} @0x{:02X}: {} hwm={}",
                         c.slot,
                         c.register_port,
                         c.chip.name(),
-                        c.hwm_address.map(|a| format!("0x{a:04X}"))
+                        c.hwm_report()
                     ));
                     match SuperIoDevice::try_open(c) {
                         Ok(dev) => {
