@@ -1,6 +1,6 @@
 # PawnIO modules (vendored)
 
-Official signed builds from [namazso/PawnIO.Modules](https://github.com/namazso/PawnIO.Modules/releases) **v0.2.9**.
+Official signed builds from [namazso/PawnIO.Modules](https://github.com/namazso/PawnIO.Modules/releases) **v0.2.12**.
 
 | File | Purpose |
 |------|---------|
