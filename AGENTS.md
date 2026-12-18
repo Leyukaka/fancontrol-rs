@@ -77,6 +77,7 @@ Rust edition 2024, stable toolchain pinned via `rust-toolchain.toml` (rustfmt + 
 3. **PWM writes are on by default** for the product UI. Use `--read-only` for diagnostics. Prefer elevated process for real HWM.
 4. Prefer `sample` / `list-sensors` / `list-controls` for validation; never write casually.
 5. **Windows Defender** may false-positive unsigned builds that call PawnIO. Do **not** disable AV; document folder exclusion for `target\` (see README). Do not change Defender settings without explicit user approval.
+6. **Gate admin & hardware-mutating calls:** Separate admin-only hardware calls from non-admin paths so non-admin runs degrade gracefully without attempting privileged calls. Under `--read-only` (`!write_enabled`), never perform hardware writes or toggle EC/MMIO/register state; open write-only helpers (e.g., EC/MMIO handoffs) lazily on first write or behind `write_enabled`.
 
 ## Commands
 
