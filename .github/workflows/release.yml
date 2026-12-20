@@ -35,6 +35,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # v0.7.6 was tagged before its version bump, so its exe reported 0.7.5 and
+      # kept offering an update to itself.
+      - name: Check tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          # A pre-release tag (v1.2.3-rc.1) may keep the plain 1.2.3 version.
+          $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+          if ($version -ne $tag -and $version -ne ($tag -split '-')[0]) {
+            throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
