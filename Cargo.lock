@@ -1346,7 +1346,6 @@ name = "fancontrol-lighting"
 version = "0.7.7"
 dependencies = [
  "thiserror 2.0.21",
- "tracing",
  "windows-sys 0.101.0",
 ]
 

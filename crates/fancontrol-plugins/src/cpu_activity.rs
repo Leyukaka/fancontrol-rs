@@ -65,10 +65,6 @@ pub fn set_sample_processes(on: bool) {
     }
 }
 
-pub fn is_enabled() -> bool {
-    shared().enabled.load(Ordering::Relaxed)
-}
-
 /// Latest snapshot (empty when disabled or not yet sampled).
 pub fn snapshot() -> ActivitySnapshot {
     shared().snap.lock().map(|g| g.clone()).unwrap_or_default()

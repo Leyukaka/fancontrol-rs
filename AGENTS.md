@@ -44,7 +44,7 @@ Optional maintainer-only preferences may live in an untracked `AGENTS.local.md` 
 | `fancontrol-core` | Domain: Sensor/Control/Curve/Profile, curve eval, profile JSON, `MetricSample` |
 | `fancontrol-plugins` | `SensorProvider` / `ControlProvider` traits, mock + host sensors |
 | `fancontrol-pawnio` | PawnIO backend (FFI + LpcIO + NCT668x EC) |
-| `fancontrol-metrics` | Metric sinks: MultiSink, SQLite, CSV export, OTEL (v0.4) |
+| `fancontrol-metrics` | Metric sinks: SQLite, CSV export, OTEL (v0.4) |
 | `fancontrol-ui` | Desktop UI **egui + eframe** (live, sliders, curve editor, graph) |
 | `fancontrol-rs` | Binary: CLI + `ui` |
 

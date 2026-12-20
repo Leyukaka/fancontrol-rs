@@ -79,7 +79,7 @@ impl AmdCpuPower {
         let pwr_unit = read_msr(&session, AMD_MSR_PWR_UNIT)?;
         Ok(Self {
             session,
-            energy_unit_joules: amd_energy_unit_joules(pwr_unit),
+            energy_unit_joules: energy_unit_joules(pwr_unit),
             state: Mutex::new(None),
         })
     }
@@ -104,7 +104,6 @@ impl AmdCpuPower {
 pub struct IntelCpuPower {
     session: PawnSession,
     energy_unit_joules: f64,
-    power_unit_watts: f64,
     limit_w: Option<f64>,
     pkg: Mutex<Option<EnergyState>>,
     dram: Mutex<Option<EnergyState>>,
@@ -116,7 +115,7 @@ impl IntelCpuPower {
     pub fn try_open() -> Result<Self, String> {
         let session = PawnSession::open_embedded("IntelMSR")?;
         let units = read_msr(&session, INTEL_MSR_RAPL_POWER_UNIT)?;
-        let energy_unit_joules = intel_energy_unit_joules(units);
+        let energy_unit_joules = energy_unit_joules(units);
         let power_unit_watts = intel_power_unit_watts(units);
         let limit_w = match read_msr(&session, INTEL_MSR_PKG_POWER_INFO) {
             Ok(info) => {
@@ -133,7 +132,6 @@ impl IntelCpuPower {
         Ok(Self {
             session,
             energy_unit_joules,
-            power_unit_watts,
             limit_w,
             pkg: Mutex::new(None),
             dram: Mutex::new(None),
@@ -167,7 +165,6 @@ impl IntelCpuPower {
             }
         };
 
-        let _ = self.power_unit_watts; // used at open for limit
         Ok(CpuPowerSample {
             package_w,
             limit_w: self.limit_w,
@@ -184,14 +181,9 @@ fn read_msr(session: &PawnSession, msr: u32) -> Result<u64, String> {
         .ok_or_else(|| format!("read_msr({msr:#x}): PawnIO returned no data"))
 }
 
-/// AMD `MSR_PWR_UNIT` energy-status unit (bits 12:8) → joules / increment.
-fn amd_energy_unit_joules(pwr_unit_msr: u64) -> f64 {
-    let esu = ((pwr_unit_msr >> 8) & 0x1F) as i32;
-    0.5f64.powi(esu)
-}
-
-/// Intel RAPL energy status unit (bits 12:8).
-fn intel_energy_unit_joules(rapl_unit: u64) -> f64 {
+/// Energy status unit (bits 12:8, same layout for AMD and Intel RAPL) in joules per
+/// increment.
+fn energy_unit_joules(rapl_unit: u64) -> f64 {
     let esu = ((rapl_unit >> 8) & 0x1F) as i32;
     0.5f64.powi(esu)
 }
@@ -256,7 +248,7 @@ mod tests {
     #[test]
     fn amd_default_energy_unit() {
         let pwr_unit = 0x10_u64 << 8;
-        let unit = amd_energy_unit_joules(pwr_unit);
+        let unit = energy_unit_joules(pwr_unit);
         assert!((unit - 1.0 / 65536.0).abs() < 1e-12);
     }
 
@@ -265,7 +257,7 @@ mod tests {
         // Common: PU=3 → 1/8 W, ESU=16 → 1/65536 J
         let u = (0x10_u64 << 8) | 0x3;
         assert!((intel_power_unit_watts(u) - 0.125).abs() < 1e-12);
-        assert!((intel_energy_unit_joules(u) - 1.0 / 65536.0).abs() < 1e-12);
+        assert!((energy_unit_joules(u) - 1.0 / 65536.0).abs() < 1e-12);
     }
 
     #[test]

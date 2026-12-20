@@ -1,7 +1,7 @@
 //! SQLite metrics store + CSV export (background writer).
 
 use crate::MetricSink;
-use fancontrol_core::{MetricSample, SensorKind, config::config_dir};
+use fancontrol_core::{MetricSample, config::config_dir};
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -50,8 +50,8 @@ enum StoreCmd {
         path: PathBuf,
         reply: SyncSender<Result<usize, String>>,
     },
-    /// Purge now; `Some(days)` also replaces the retention used from then on.
-    PurgeNow(Option<u32>),
+    /// Set the retention (days) used from then on, and purge now.
+    Purge(u32),
     Shutdown,
 }
 
@@ -105,22 +105,9 @@ impl SqliteMetricsStore {
         Ok(reply_rx)
     }
 
-    /// Blocking export (CLI / tests): waits up to 30 s for the row count.
-    pub fn request_export_csv(&self, path: impl Into<PathBuf>) -> Result<usize, String> {
-        self.start_export_csv(path)?
-            .recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "metrics CSV export timed out".to_string())?
-    }
-
-    pub fn request_purge(&self) {
-        let _ = self.tx.try_send(StoreCmd::PurgeNow(None));
-    }
-
     /// Change the retention of the running store and purge with it right away.
     pub fn set_retention_and_purge(&self, retention_days: u32) {
-        let _ = self
-            .tx
-            .try_send(StoreCmd::PurgeNow(Some(retention_days.max(1))));
+        let _ = self.tx.try_send(StoreCmd::Purge(retention_days.max(1)));
     }
 }
 
@@ -173,10 +160,8 @@ fn writer_loop(path: PathBuf, mut retention_days: u32, flush_ms: u64, rx: Receiv
                 let r = export_csv(&conn, &path);
                 let _ = reply.send(r);
             }
-            Ok(StoreCmd::PurgeNow(days)) => {
-                if let Some(days) = days {
-                    retention_days = days;
-                }
+            Ok(StoreCmd::Purge(days)) => {
+                retention_days = days;
                 if !pending.is_empty() {
                     let _ = flush_inserts(&conn, &pending);
                     pending.clear();
@@ -247,12 +232,6 @@ fn purge_old(conn: &Connection, retention_days: u32) {
     }
 }
 
-/// Options for a one-shot CSV export (used by tests / future UI filters).
-#[derive(Debug, Clone, Default)]
-pub struct CsvExportOptions {
-    pub sensor_id_prefix: Option<String>,
-}
-
 fn export_csv(conn: &Connection, path: &Path) -> Result<usize, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -287,19 +266,6 @@ fn export_csv(conn: &Connection, path: &Path) -> Result<usize, String> {
         n += 1;
     }
     Ok(n)
-}
-
-/// Parse kind string back (tests / tooling).
-#[allow(dead_code)]
-fn kind_from_str(s: &str) -> SensorKind {
-    match s {
-        "temperature" => SensorKind::Temperature,
-        "fan_rpm" => SensorKind::FanRpm,
-        "voltage" => SensorKind::Voltage,
-        "power" => SensorKind::Power,
-        "load" => SensorKind::Load,
-        _ => SensorKind::Other,
-    }
 }
 
 #[cfg(test)]
@@ -350,7 +316,11 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
 
         let csv_path = dir.path().join("out.csv");
-        let n = store.request_export_csv(&csv_path).expect("export");
+        let reply = store.start_export_csv(&csv_path).expect("queue export");
+        let n = reply
+            .recv_timeout(Duration::from_secs(30))
+            .expect("export reply")
+            .expect("export");
         assert!(n >= 2, "expected rows, got {n}");
         let text = std::fs::read_to_string(&csv_path).unwrap();
         assert!(text.contains("host.gpu0.power.draw"));

@@ -67,7 +67,7 @@ Last aligned with product reality: **v0.7.4** (RAM use: working set trimmed when
 
 Spec: `specs/07-metrics-telemetry.md`.
 
-- [x] `MetricSample` + `MetricSink` / MultiSink (`fancontrol-metrics`)
+- [x] `MetricSample` + `MetricSink` (`fancontrol-metrics`)
 - [x] Graph multi-kind (GPU power/util/clocks/VRAM/fan) + dual unit plots
 - [x] Power (W) Y-axis ceiling from GPU `power.limit`
 - [x] Local SQLite store (opt-in Options, retention, sample interval)

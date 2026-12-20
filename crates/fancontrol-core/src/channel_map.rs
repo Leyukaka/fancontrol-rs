@@ -109,14 +109,6 @@ impl ChannelMap {
         self.controls.insert(id.into(), name.into());
     }
 
-    pub fn load() -> Result<Self> {
-        let path = Self::map_path()?;
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        Self::load_from_path(&path)
-    }
-
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let data = fs::read_to_string(path)?;
         let map: Self = serde_json::from_str(&data)?;
@@ -193,7 +185,6 @@ mod tests {
 
     #[test]
     fn missing_file_is_default() {
-        // load_from_path on missing should error; load() uses default when missing via map_path
         let err = ChannelMap::load_from_path(Path::new("Z:/no/such/channel-map.json"));
         assert!(err.is_err());
     }

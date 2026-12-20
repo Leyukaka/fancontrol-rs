@@ -69,7 +69,7 @@ impl Drop for MmioGuard<'_> {
 impl GigabyteEc {
     /// Probe for Gigabyte's secondary-chip EC via `IsaBridgeEC`.
     ///
-    /// Caller should hold [`crate::mutex_isa::IsaBusGuard`] because
+    /// Caller should hold [`crate::bus_mutex::ISA`] because
     /// `ioctl_find_superio_mmio` probes Super I/O config space (`0x2E`/`0x4E`).
     pub fn try_open() -> Result<Self, String> {
         let session = PawnSession::open_embedded("IsaBridgeEC")?;

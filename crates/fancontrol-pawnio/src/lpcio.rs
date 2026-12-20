@@ -98,7 +98,7 @@ impl LpcIo {
 
     /// Check whether an ITE secondary chip at `0x4E` has LDN `0x0F` (SMFI) active
     /// (reg `0x30` non-zero on two reads), indicating Gigabyte's secondary EC may
-    /// be running on it. Caller must hold `IsaBusGuard`.
+    /// be running on it. Caller must hold the `ISA` bus guard.
     pub fn check_ite_smfi_active(&self) -> bool {
         let Ok(()) = self.select_ldn(0x0F) else {
             return false;

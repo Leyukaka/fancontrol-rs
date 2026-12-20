@@ -75,16 +75,6 @@ pub fn list_profiles() -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// Delete a profile by id.
-pub fn delete_profile(id: &str) -> Result<()> {
-    let path = profile_path(id)?;
-    if !path.exists() {
-        return Err(CoreError::ProfileNotFound(id.to_string()));
-    }
-    fs::remove_file(path)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,7 +105,7 @@ mod tests {
         let loaded = load_profile_from_path(&path).unwrap();
         assert_eq!(loaded.id.as_str(), "default");
         assert_eq!(loaded.curves.len(), 1);
-        assert_eq!(loaded.assignment_for("mock.cpu_fan").unwrap().name, "Quiet");
+        assert_eq!(loaded.assignments["mock.cpu_fan"], "quiet");
     }
 
     #[test]

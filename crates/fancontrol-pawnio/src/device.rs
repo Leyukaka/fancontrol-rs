@@ -4,6 +4,15 @@ use crate::it87::It87Device;
 use crate::nct668::{HwmSample, Nct668Device};
 use crate::superio::{DetectedChip, NctBankedDevice, TempSource};
 
+/// Duty percent to the 8-bit PWM register scale (100 % = 255).
+pub(crate) fn percent_to_pwm(percent: u8) -> u8 {
+    (f64::from(percent.min(100)) * 2.55).round() as u8
+}
+
+pub(crate) fn pwm_to_percent(raw: u8) -> u8 {
+    (f64::from(raw) / 2.55).round() as u8
+}
+
 pub enum SuperIoDevice {
     Banked(NctBankedDevice),
     Nct668(Nct668Device),
@@ -57,7 +66,7 @@ impl SuperIoDevice {
             Self::Nct668(d) => d
                 .control_slots()
                 .into_iter()
-                .map(|(slot, _)| (slot, d.rpm_index_for_control(slot)))
+                .map(|(slot, fan)| (slot, Some(fan)))
                 .collect(),
             Self::It87(d) => (0..d.control_count()).map(|i| (i, Some(i))).collect(),
         }

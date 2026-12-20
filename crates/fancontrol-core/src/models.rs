@@ -226,18 +226,6 @@ impl FanCurve {
                 return Err(format!("duty out of range (0..=100): {}", p.duty));
             }
         }
-        // Ensure non-decreasing temperatures after sort check
-        let mut sorted = self.points.clone();
-        sorted.sort_by(|a, b| {
-            a.temperature
-                .partial_cmp(&b.temperature)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for w in sorted.windows(2) {
-            if w[1].temperature < w[0].temperature {
-                return Err("points must be sortable by temperature".into());
-            }
-        }
         if self.hysteresis_c < 0.0 {
             return Err("hysteresis_c must be >= 0".into());
         }
@@ -303,12 +291,6 @@ impl Profile {
 
     pub fn find_curve(&self, curve_id: &str) -> Option<&FanCurve> {
         self.curves.iter().find(|c| c.id.as_str() == curve_id)
-    }
-
-    pub fn assignment_for(&self, control_id: &str) -> Option<&FanCurve> {
-        self.assignments
-            .get(control_id)
-            .and_then(|cid| self.find_curve(cid))
     }
 
     pub fn validate(&self) -> Result<(), String> {

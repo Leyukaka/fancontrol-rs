@@ -13,7 +13,7 @@
 //! Read-only: no SPD writes are ever issued. Every bus transaction goes
 //! through a short timeout so a wedged / absent device cannot hang sampling.
 
-use crate::mutex_smbus::SmbusGuard;
+use crate::bus_mutex::SMBUS;
 use crate::session::PawnSession;
 use std::time::Duration;
 
@@ -22,7 +22,6 @@ const PROTOCOL_BYTE_DATA: u64 = 2;
 const PROTOCOL_WORD_DATA: u64 = 3;
 
 const SMBUS_READ: u64 = 1;
-const SMBUS_WRITE: u64 = 0;
 
 /// Standard SPD/SPD5 hub address range on the SMBus.
 const SPD_ADDR_FIRST: u8 = 0x50;
@@ -98,7 +97,7 @@ impl DimmTemp {
 
     /// Read all detected DIMM temperatures (°C), skipping any that fail.
     pub fn sample_all(&self) -> Vec<(usize, f64)> {
-        let _guard = SmbusGuard::acquire(XFER_TIMEOUT);
+        let _guard = SMBUS.acquire(XFER_TIMEOUT);
         let mut out = Vec::with_capacity(self.slots.len());
         for (i, slot) in self.slots.iter().enumerate() {
             match read_temperature_c(&self.session, slot.addr) {
@@ -113,7 +112,7 @@ impl DimmTemp {
 }
 
 fn probe_ddr5_slots(session: &PawnSession) -> Vec<DimmSlot> {
-    let _guard = SmbusGuard::acquire(XFER_TIMEOUT);
+    let _guard = SMBUS.acquire(XFER_TIMEOUT);
     let mut slots = Vec::new();
     for addr in SPD_ADDR_FIRST..=SPD_ADDR_LAST {
         if is_ddr5_spd_hub(session, addr) {
@@ -196,10 +195,6 @@ fn smbus_read_word(session: &PawnSession, addr: u8, reg: u64) -> Result<u16, Str
     let v = out.first().copied().ok_or("empty SMBus response")?;
     Ok(v as u16)
 }
-
-// Suppress unused-const warnings for the write direction constant: it
-// documents the ioctl shape even though this module never issues writes.
-const _: u64 = SMBUS_WRITE;
 
 #[cfg(test)]
 mod tests {

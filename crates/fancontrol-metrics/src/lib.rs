@@ -1,14 +1,10 @@
 //! Metric sinks for fancontrol-rs: local SQLite, CSV export, OTLP/HTTP.
 
-mod multi;
 mod otlp;
 mod sqlite;
 
-pub use multi::{MultiSink, NullSink};
 pub use otlp::OtlpSink;
-pub use sqlite::{
-    CsvExportOptions, SqliteMetricsStore, SqliteStoreConfig, default_metrics_db_path,
-};
+pub use sqlite::{SqliteMetricsStore, SqliteStoreConfig, default_metrics_db_path};
 
 use fancontrol_core::MetricSample;
 

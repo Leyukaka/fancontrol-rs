@@ -30,7 +30,7 @@
 | `fancontrol-core` | Domain models (Sensor, Control, Curve, Profile), curve eval, channel map, config paths, `MetricSample` |
 | `fancontrol-plugins` | Traits (`SensorProvider` / `ControlProvider`), registry, mock, host sensors |
 | `fancontrol-pawnio` | PawnIOLib FFI, LpcIO modules, Super I/O detect, NCT668x EC HWM |
-| `fancontrol-metrics` | Metric sinks: MultiSink, SQLite store, CSV export, OTEL (v0.4) |
+| `fancontrol-metrics` | Metric sinks: SQLite store, CSV export, OTEL (v0.4) |
 | `fancontrol-ui` | Desktop UI (egui + eframe **0.36**): live view, sliders, curves, graph, options |
 | `fancontrol-rs` | Binary: CLI harness + `ui` subcommand |
 
@@ -74,7 +74,7 @@ Hardware (PawnIO) + Host (nvidia-smi / storage IOCTL) + Mock
    Core (curve evaluation, profiles) + MetricSample batch
         ↓
    UI (display + user input) / CLI
-   MultiSink → SQLite / OTEL (opt-in, background)
+   Metric sinks: SQLite / OTEL (opt-in, background)
         ↓
    Write queue → ControlProvider::set_duty  (only if allow_hw_write)
 ```

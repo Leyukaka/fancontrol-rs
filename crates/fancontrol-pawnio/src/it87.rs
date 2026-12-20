@@ -4,9 +4,10 @@
 //! tachometer formulas, and firmware restore logic adapted from
 //! LibreHardwareMonitor `IT87XX.cs` (MPL-2.0).
 
+use crate::bus_mutex::ISA;
+use crate::device::{percent_to_pwm, pwm_to_percent};
 use crate::gigabyte_ec::GigabyteEc;
 use crate::lpcio::LpcIo;
-use crate::mutex_isa::IsaBusGuard;
 use crate::nct668::HwmSample;
 use crate::superio::{DetectedChip, SuperIoChip, TempSource};
 use std::sync::{Mutex, OnceLock};
@@ -156,7 +157,7 @@ impl It87Device {
         let profile = chip_profile(chip_id);
         let lpc = LpcIo::open()?;
         let gigabyte_ec_candidate = {
-            let _g = IsaBusGuard::acquire(Duration::from_millis(200));
+            let _g = ISA.acquire(Duration::from_millis(200));
             lpc.setup_ite_hwm_bars(detected.slot, detected.register_port)?;
             lpc.read_port(hwm + ADDR_OFF).map_err(|e| {
                 format!(
@@ -187,7 +188,7 @@ impl It87Device {
 
         // Verify ITE vendor ID, EC configuration bit, and 16-bit fan enable mask.
         {
-            let _g = IsaBusGuard::acquire(Duration::from_millis(200));
+            let _g = ISA.acquire(Duration::from_millis(200));
             if dev.profile.requires_bank_select {
                 let _ = dev.select_bank_unlocked(0);
             }
@@ -296,7 +297,7 @@ impl It87Device {
     }
 
     pub fn read_temp_c(&self, reg: u16) -> Result<Option<f64>, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
             return Ok(None);
         }
@@ -311,7 +312,7 @@ impl It87Device {
     }
 
     pub fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
             return Ok(None);
         }
@@ -358,7 +359,7 @@ impl It87Device {
     }
 
     pub fn read_duty_percent(&self, index: usize) -> Result<u8, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
             return Err("bank select failed".into());
         }
@@ -381,7 +382,7 @@ impl It87Device {
             let Some(ext) = self.read_byte_unlocked(FAN_PWM_CTRL_EXT_REG[index])? else {
                 return Ok(None);
             };
-            Ok(Some(ext_pwm_to_percent(ext)))
+            Ok(Some(pwm_to_percent(ext)))
         } else {
             Ok(Some(legacy_pwm_to_percent(ctrl)))
         }
@@ -389,7 +390,7 @@ impl It87Device {
 
     /// Batch-read all temps, fans, and duties under a single ISA bus guard.
     pub fn sample_all(&self) -> Result<HwmSample, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(200));
+        let _g = ISA.acquire(Duration::from_millis(200));
         if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
             return Err("ITE bank 0 select failed".into());
         }
@@ -413,10 +414,9 @@ impl It87Device {
         if index >= self.profile.control_count {
             return Err("control index out of range".into());
         }
-        let percent = percent.min(100);
         let pwm = percent_to_pwm(percent);
 
-        let _g = IsaBusGuard::acquire_for_write(Duration::from_millis(1000))?;
+        let _g = ISA.acquire_for_write(Duration::from_millis(1000))?;
         if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
             return Err("ITE bank 0 select failed".into());
         }
@@ -484,7 +484,7 @@ impl It87Device {
     /// Write back firmware PWM registers saved before our first manual write,
     /// returning every touched header to BIOS SmartFan / SmartGuardian. **Writes hardware.**
     pub fn restore_auto(&self) -> Result<(), String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(1000));
+        let _g = ISA.acquire(Duration::from_millis(1000));
         if self.profile.requires_bank_select {
             let _ = self.select_bank_unlocked(0);
         }
@@ -581,14 +581,6 @@ fn decode_fan_rpm_8bit(raw: u8, divisor: u32) -> Option<f64> {
     }
 }
 
-fn percent_to_pwm(percent: u8) -> u8 {
-    ((f64::from(percent.min(100)) * 2.55).round() as u16).min(255) as u8
-}
-
-fn ext_pwm_to_percent(raw: u8) -> u8 {
-    ((f64::from(raw) * 100.0 / 255.0).round() as u8).min(100)
-}
-
 fn legacy_pwm_to_percent(ctrl: u8) -> u8 {
     ((f64::from(ctrl & 0x7F) * 100.0 / 127.0).round() as u8).min(100)
 }
@@ -639,9 +631,9 @@ mod tests {
     fn pwm_percent_roundtrip() {
         assert_eq!(percent_to_pwm(0), 0);
         assert_eq!(percent_to_pwm(100), 255);
-        assert_eq!(ext_pwm_to_percent(0), 0);
-        assert_eq!(ext_pwm_to_percent(255), 100);
-        assert_eq!(ext_pwm_to_percent(percent_to_pwm(50)), 50);
+        assert_eq!(pwm_to_percent(0), 0);
+        assert_eq!(pwm_to_percent(255), 100);
+        assert_eq!(pwm_to_percent(percent_to_pwm(50)), 50);
         assert_eq!(legacy_pwm_to_percent(0x7F), 100);
         assert_eq!(legacy_pwm_to_percent(0x00), 0);
     }

@@ -4,7 +4,7 @@ use crate::curve::{CurveEvalState, apply_response_time, evaluate_curve};
 use crate::models::Profile;
 use crate::temp_source::resolve_curve_temp_sensor;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Duty applied when a control's curve has no temperature to read: running blind
 /// at the last duty could under-cool, so fail loud instead.
@@ -118,15 +118,11 @@ pub fn evaluate_profile_step_at(
     result
 }
 
-/// Suggested default poll interval for the control loop.
-pub fn default_interval() -> Duration {
-    Duration::from_millis(1000)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{CurvePoint, FanCurve, Profile};
+    use std::time::Duration;
 
     #[test]
     fn evaluates_assignment() {

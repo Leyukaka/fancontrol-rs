@@ -21,7 +21,7 @@ Spec for **v0.4.0** metrics pipeline. Complements UI graph / GPU panel (`04-ui.m
 ```
 Poll snapshot
     → MetricSample[]
-    → MultiSink
+    → enabled sinks
          ├── (implicit) UI histories / GPU panel from same poll values
          ├── LocalSqliteSink   (opt-in)
          └── OtlpSink          (opt-in, OTLP/HTTP JSON)
@@ -47,7 +47,7 @@ trait MetricSink: Send {
 }
 ```
 
-`MultiSink` fans out to enabled sinks. Sinks that do disk/network work use a **background channel/thread**.
+The app sends each batch to every enabled sink. Sinks that do disk/network work use a **background channel/thread**.
 
 ## Graph multi-kind
 

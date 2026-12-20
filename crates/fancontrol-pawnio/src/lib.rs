@@ -4,6 +4,7 @@
 //! (`modules/LpcIO.bin`). Super I/O detection and Nuvoton banked HWM reads
 //! are implemented; full chip coverage is incremental.
 
+mod bus_mutex;
 mod cpu_power;
 mod device;
 mod dimm_temp;
@@ -11,8 +12,6 @@ mod ffi;
 mod gigabyte_ec;
 mod it87;
 mod lpcio;
-mod mutex_isa;
-mod mutex_smbus;
 mod nct668;
 mod provider;
 mod session;

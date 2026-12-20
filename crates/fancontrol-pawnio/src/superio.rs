@@ -3,8 +3,9 @@
 //! Detection sequences adapted from LibreHardwareMonitor (MPL-2.0).
 //! Sensor register maps for the common NCT679x family (not NCT668x EC).
 
+use crate::bus_mutex::ISA;
+use crate::device::{percent_to_pwm, pwm_to_percent};
 use crate::lpcio::LpcIo;
-use crate::mutex_isa::IsaBusGuard;
 use crate::nct668::HwmSample;
 use std::sync::Mutex;
 use std::thread;
@@ -118,19 +119,10 @@ fn classify_winbond(id: u8, revision: u8) -> SuperIoChip {
         return SuperIoChip::Nct668x { id, revision };
     }
     // Known banked NCT / Winbond monitor chips (subset of LHM map).
-    let banked = matches!(
+    if matches!(
         id,
         0xB4 | 0xC3 | 0xC4 | 0xC5 | 0xC8 | 0xC9 | 0xD1 | 0xD3 | 0xD4 | 0xD8
-    ) || matches!(
-        (id, revision & 0xF0),
-        (0xB4, 0x70) | (0xC3, 0x30) | (0xC5, 0x60) | (0xC4, 0x50)
-    );
-    if banked
-        || matches!(
-            id,
-            0xC8 | 0xC9 | 0xD1 | 0xD3 | 0xD4 | 0xD8 | 0xB4 | 0xC3 | 0xC5
-        )
-    {
+    ) {
         SuperIoChip::NctBanked { id, revision }
     } else {
         SuperIoChip::Unknown { id, revision }
@@ -206,7 +198,7 @@ fn hwm_reject_note(addr: u16, verify: u16, errors: &[String]) -> String {
 
 /// Detect Super I/O chips on both LPC slots (read-only config probes).
 pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
-    let _guard = IsaBusGuard::acquire(Duration::from_millis(200));
+    let _guard = ISA.acquire(Duration::from_millis(200));
     let lpc = LpcIo::open()?;
     let mut found = Vec::new();
 
@@ -354,10 +346,6 @@ pub fn detect_chips() -> Result<Vec<DetectedChip>, String> {
 pub struct NctBankedDevice {
     lpc: LpcIo,
     hwm: u16,
-    #[allow(dead_code)]
-    chip: SuperIoChip,
-    /// Last known duties 0..=100 (software cache; HW may differ until written).
-    duties: Mutex<Vec<u8>>,
     /// Firmware (mode, pwm command) bytes saved before our first write per control,
     /// written back by [`Self::restore_auto`].
     initial: Mutex<Vec<Option<(u8, u8)>>>,
@@ -379,7 +367,7 @@ impl NctBankedDevice {
 
         let lpc = LpcIo::open()?;
         {
-            let _g = IsaBusGuard::acquire(Duration::from_millis(200));
+            let _g = ISA.acquire(Duration::from_millis(200));
             // Once only - select_slot again would clear BARs.
             lpc.setup_nuvoton_hwm_bars(
                 detected.slot,
@@ -401,8 +389,6 @@ impl NctBankedDevice {
         Ok(Self {
             lpc,
             hwm,
-            chip: detected.chip,
-            duties: Mutex::new(vec![0u8; control_count]),
             initial: Mutex::new(vec![None; control_count]),
             fan_count,
             control_count,
@@ -445,7 +431,7 @@ impl NctBankedDevice {
         reg: u16,
         half_reg: Option<(u16, u8)>,
     ) -> Result<Option<f64>, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         self.read_temp_c_unlocked(reg, half_reg)
     }
 
@@ -471,7 +457,7 @@ impl NctBankedDevice {
 
     /// 13-bit fan count → RPM (LHM formula).
     pub fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         self.read_fan_rpm_unlocked(index)
     }
 
@@ -499,7 +485,7 @@ impl NctBankedDevice {
 
     /// Current PWM output as percent 0..=100.
     pub fn read_duty_percent(&self, index: usize) -> Result<u8, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         self.read_duty_percent_unlocked(index)
     }
 
@@ -510,13 +496,13 @@ impl NctBankedDevice {
         // PWM out regs for classic NCT679x
         let regs: [u16; 7] = [0x001, 0x003, 0x011, 0x013, 0x015, 0x017, 0x029];
         let value = self.read_byte(regs[index])?;
-        Ok(((f64::from(value) / 2.55).round() as u8).min(100))
+        Ok(pwm_to_percent(value))
     }
 
     /// Every temp, fan and duty under one bus lock: one global ISA mutex wait per
     /// poll instead of one per register (about 21 on a 7-channel chip).
     pub fn sample_all(&self) -> Result<HwmSample, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(200));
+        let _g = ISA.acquire(Duration::from_millis(200));
         let mut s = HwmSample::default();
         for ts in self.temp_sources() {
             let v = self.read_temp_c_unlocked(ts.reg, ts.half)?;
@@ -536,11 +522,10 @@ impl NctBankedDevice {
         if index >= self.control_count {
             return Err("control index out of range".into());
         }
-        let percent = percent.min(100);
-        let pwm = ((f64::from(percent) * 2.55).round() as u16).min(255) as u8;
+        let pwm = percent_to_pwm(percent);
         let (mode_reg, cmd_reg) = (BANKED_MODE_REGS[index], BANKED_CMD_REGS[index]);
 
-        let _g = IsaBusGuard::acquire_for_write(Duration::from_millis(1000))?;
+        let _g = ISA.acquire_for_write(Duration::from_millis(1000))?;
         {
             let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
             if initial[index].is_none() {
@@ -551,16 +536,13 @@ impl NctBankedDevice {
         // Do not select_slot (clears BARs).
         self.write_byte(mode_reg, 0)?;
         self.write_byte(cmd_reg, pwm)?;
-        if let Ok(mut d) = self.duties.lock() {
-            d[index] = percent;
-        }
         Ok(())
     }
 
     /// Write back the firmware mode / command bytes saved before our first write,
     /// returning every touched control to BIOS SmartFan. **Writes hardware.**
     pub fn restore_auto(&self) -> Result<(), String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(1000));
+        let _g = ISA.acquire(Duration::from_millis(1000));
         let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
         let mut first_err = None;
         for (index, saved) in initial.iter_mut().enumerate() {

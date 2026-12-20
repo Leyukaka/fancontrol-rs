@@ -7,8 +7,9 @@
 //! SmartFan engine. Without the DR fan-config phase (request → manual bit →
 //! command → done), writes look like they "snap back" to a BIOS curve (e.g. 60%).
 
+use crate::bus_mutex::ISA;
+use crate::device::{percent_to_pwm, pwm_to_percent};
 use crate::lpcio::LpcIo;
-use crate::mutex_isa::IsaBusGuard;
 use crate::superio::{DetectedChip, SuperIoChip, TempSource};
 use std::sync::Mutex;
 use std::thread;
@@ -45,138 +46,72 @@ const FAN_RPM_DR: &[u16] = &[
     0x158, 0x156, 0x154,
 ];
 
-/// Per-channel DR control descriptors (LHM).
-/// `out` = duty cycle sensor, `cmd` = software command, `mode` + `mode_bit` = manual enable.
+/// One PWM output channel.
 #[derive(Clone, Copy)]
-struct DrChannel {
+struct Channel {
+    /// Duty readback register.
     out: u16,
-    cmd: u16,
-    mode: u16,
-    mode_bit: i8, // -1 = invalid
-    rpm_idx: Option<usize>,
+    /// Software control, `None` when only the BIOS can drive the header.
+    write: Option<WriteRegs>,
+    /// Paired tachometer index.
+    rpm_idx: usize,
 }
 
-/// Indices 0-15; slot 8 unused (0xFFF).
-const DR_CHANNELS: [DrChannel; 16] = [
-    // 0 CPU
-    DrChannel {
-        out: 0x160,
-        cmd: 0xA28,
-        mode: 0xA00,
-        mode_bit: 0,
-        rpm_idx: Some(0),
-    },
-    // 1 Pump
-    DrChannel {
-        out: 0x161,
-        cmd: 0xA29,
-        mode: 0xA00,
-        mode_bit: 1,
-        rpm_idx: Some(1),
-    },
-    // 2 Chipset
-    DrChannel {
-        out: 0x162,
-        cmd: 0xA2A,
-        mode: 0xA00,
-        mode_bit: 2,
-        rpm_idx: Some(2),
-    },
-    // 3 EZ-Connect
-    DrChannel {
-        out: 0x163,
-        cmd: 0xA2B,
-        mode: 0xA00,
-        mode_bit: 3,
-        rpm_idx: Some(3),
-    },
-    DrChannel {
-        out: 0x164,
-        cmd: 0xFFFF,
-        mode: 0xA00,
-        mode_bit: -1,
-        rpm_idx: Some(4),
-    },
-    DrChannel {
-        out: 0x165,
-        cmd: 0xFFFF,
-        mode: 0xA00,
-        mode_bit: -1,
-        rpm_idx: Some(5),
-    },
-    DrChannel {
-        out: 0x166,
-        cmd: 0xFFFF,
-        mode: 0xA00,
-        mode_bit: -1,
-        rpm_idx: Some(6),
-    },
-    DrChannel {
-        out: 0x167,
-        cmd: 0xFFFF,
-        mode: 0xA00,
-        mode_bit: -1,
-        rpm_idx: Some(7),
-    },
-    // 8 unused
-    DrChannel {
-        out: 0xFFFF,
-        cmd: 0xFFFF,
-        mode: 0xFFFF,
-        mode_bit: -1,
-        rpm_idx: None,
-    },
-    // 9 SYSFAN7
-    DrChannel {
-        out: 0xC93,
-        cmd: 0x8E9,
-        mode: 0x80F,
-        mode_bit: 1,
-        rpm_idx: Some(9),
-    },
-    // 10-15 SYSFAN1-6 (LHM order)
-    DrChannel {
-        out: 0xE05,
-        cmd: 0x265,
-        mode: 0x80F,
-        mode_bit: 7,
-        rpm_idx: Some(10),
-    },
-    DrChannel {
-        out: 0xE04,
-        cmd: 0x264,
-        mode: 0x80F,
-        mode_bit: 6,
-        rpm_idx: Some(11),
-    },
-    DrChannel {
-        out: 0xE03,
-        cmd: 0x263,
-        mode: 0x80F,
-        mode_bit: 5,
-        rpm_idx: Some(12),
-    },
-    DrChannel {
-        out: 0xE02,
-        cmd: 0x262,
-        mode: 0x80F,
-        mode_bit: 4,
-        rpm_idx: Some(13),
-    },
-    DrChannel {
-        out: 0xE01,
-        cmd: 0x261,
-        mode: 0x80F,
-        mode_bit: 3,
-        rpm_idx: Some(14),
-    },
-    DrChannel {
-        out: 0xE00,
-        cmd: 0x260,
-        mode: 0x80F,
-        mode_bit: 2,
-        rpm_idx: Some(15),
-    },
+#[derive(Clone, Copy)]
+struct WriteRegs {
+    cmd: u16,
+    /// Register and mask of the manual-mode bit.
+    mode: u16,
+    mask: u8,
+}
+
+const fn channel(out: u16, cmd: u16, mode: u16, bit: u8, rpm_idx: usize) -> Option<Channel> {
+    let mask = 1 << bit;
+    Some(Channel {
+        out,
+        write: Some(WriteRegs { cmd, mode, mask }),
+        rpm_idx,
+    })
+}
+
+const fn bios_only(out: u16, rpm_idx: usize) -> Option<Channel> {
+    Some(Channel {
+        out,
+        write: None,
+        rpm_idx,
+    })
+}
+
+const CLASSIC_CHANNELS: [Option<Channel>; 8] = [
+    channel(0x160, 0xA28, 0xA00, 0, 0),
+    channel(0x161, 0xA29, 0xA00, 1, 1),
+    channel(0x162, 0xA2A, 0xA00, 2, 2),
+    channel(0x163, 0xA2B, 0xA00, 3, 3),
+    channel(0x164, 0xA2C, 0xA00, 4, 4),
+    channel(0x165, 0xA2D, 0xA00, 5, 5),
+    channel(0x166, 0xA2E, 0xA00, 6, 6),
+    channel(0x167, 0xA2F, 0xA00, 7, 7),
+];
+
+/// NCT6687DR channels (LHM), indexed by control slot.
+const DR_CHANNELS: [Option<Channel>; 16] = [
+    channel(0x160, 0xA28, 0xA00, 0, 0), // CPU
+    channel(0x161, 0xA29, 0xA00, 1, 1), // Pump
+    channel(0x162, 0xA2A, 0xA00, 2, 2), // Chipset
+    channel(0x163, 0xA2B, 0xA00, 3, 3), // EZ-Connect
+    bios_only(0x164, 4),
+    bios_only(0x165, 5),
+    bios_only(0x166, 6),
+    bios_only(0x167, 7),
+    None,
+    channel(0xC93, 0x8E9, 0x80F, 1, 9), // SYSFAN7
+    // SYSFAN1-6 (LHM order)
+    channel(0xE05, 0x265, 0x80F, 7, 10),
+    channel(0xE04, 0x264, 0x80F, 6, 11),
+    channel(0xE03, 0x263, 0x80F, 5, 12),
+    channel(0xE02, 0x262, 0x80F, 4, 13),
+    channel(0xE01, 0x261, 0x80F, 3, 14),
+    channel(0xE00, 0x260, 0x80F, 2, 15),
 ];
 
 // Fan engine status (Linux nct6687d / LHM)
@@ -188,10 +123,6 @@ const FAN_CFG_CHECK_DONE: u8 = 1 << 5;
 const FAN_CFG_REQ: u8 = 0x80;
 const FAN_CFG_DONE: u8 = 0x40;
 const FAN_PWM_REQUEST: u16 = 0xA01;
-const FAN_CONTROL_MODE_PRIMARY: u16 = 0xA00;
-
-const FAN_PWM_CMD_PRIMARY: [u16; 8] = [0xA28, 0xA29, 0xA2A, 0xA2B, 0xA2C, 0xA2D, 0xA2E, 0xA2F];
-const PWM_PRIMARY: [u16; 8] = [0x160, 0x161, 0x162, 0x163, 0x164, 0x165, 0x166, 0x167];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -202,22 +133,10 @@ enum Layout {
 pub struct Nct668Device {
     lpc: LpcIo,
     hwm: u16,
-    #[allow(dead_code)]
-    slot: u8,
-    #[allow(dead_code)]
-    register_port: u16,
-    #[allow(dead_code)]
-    chip: SuperIoChip,
     layout: Layout,
-    /// Hardware control slot → out register (0xFFFF = hole)
-    control_out: Vec<u16>,
-    control_cmd: Vec<u16>,
-    control_mode: Vec<u16>,
-    control_mode_bit: Vec<i8>,
-    control_rpm_idx: Vec<Option<usize>>,
-    fan_rpm_regs: Vec<u16>,
-    /// Last software-commanded duty (UI can prefer this while locked)
-    duties: Mutex<Vec<u8>>,
+    /// Indexed by control slot (`None` = hole in the layout).
+    channels: &'static [Option<Channel>],
+    fan_rpm_regs: &'static [u16],
     /// Firmware pwm command saved before our first write per control slot,
     /// written back by [`Self::restore_auto`] (which always clears the manual bit).
     initial: Mutex<Vec<Option<u8>>>,
@@ -235,7 +154,7 @@ impl Nct668Device {
 
         let lpc = LpcIo::open()?;
         {
-            let _g = IsaBusGuard::acquire(Duration::from_millis(200));
+            let _g = ISA.acquire(Duration::from_millis(200));
             lpc.setup_nuvoton_hwm_bars(
                 detected.slot,
                 detected.register_port,
@@ -246,22 +165,14 @@ impl Nct668Device {
         let mut dev = Self {
             lpc,
             hwm,
-            slot: detected.slot,
-            register_port: detected.register_port,
-            chip: detected.chip,
             layout: Layout::Classic,
-            control_out: PWM_PRIMARY.to_vec(),
-            control_cmd: FAN_PWM_CMD_PRIMARY.to_vec(),
-            control_mode: vec![FAN_CONTROL_MODE_PRIMARY; 8],
-            control_mode_bit: (0..8).map(|i| i as i8).collect(),
-            control_rpm_idx: (0..8).map(Some).collect(),
-            fan_rpm_regs: FAN_RPM_CLASSIC.to_vec(),
-            duties: Mutex::new(vec![0u8; 8]),
-            initial: Mutex::new(vec![None; 8]),
+            channels: &CLASSIC_CHANNELS,
+            fan_rpm_regs: FAN_RPM_CLASSIC,
+            initial: Mutex::default(),
         };
 
         {
-            let _g = IsaBusGuard::acquire(Duration::from_millis(100));
+            let _g = ISA.acquire(Duration::from_millis(100));
             dev.lpc.read_port(hwm + EC_PAGE_OFF).map_err(|e| {
                 format!(
                     "HWM port 0x{:04X} not readable after find_bars: {e}.",
@@ -271,7 +182,7 @@ impl Nct668Device {
         }
 
         {
-            let _g = IsaBusGuard::acquire(Duration::from_millis(100));
+            let _g = ISA.acquire(Duration::from_millis(100));
             // Monitoring init (same as LibreHardwareMonitor's NCT6687D setup): needed
             // to read temps, so it also runs in a read-only session. Only write a
             // register that differs, so an already-initialised EC is left untouched.
@@ -312,18 +223,13 @@ impl Nct668Device {
             tracing::info!("NCT668x: classic 8-channel layout");
         }
 
-        let n = dev.control_out.len();
-        *dev.duties.lock().expect("duties") = vec![0u8; n];
-        *dev.initial.lock().expect("initial") = vec![None; n];
+        dev.initial = Mutex::new(vec![None; dev.channels.len()]);
         Ok(dev)
     }
 
     fn probe_extended_outs(&self) -> bool {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(80));
-        for ch in DR_CHANNELS.iter().skip(9) {
-            if ch.out == 0xFFFF {
-                continue;
-            }
+        let _g = ISA.acquire(Duration::from_millis(80));
+        for ch in DR_CHANNELS.iter().skip(9).flatten() {
             if let Ok(v) = self.read_byte(ch.out)
                 && (5..=250).contains(&v)
             {
@@ -335,12 +241,8 @@ impl Nct668Device {
 
     fn apply_dr_layout(&mut self) {
         self.layout = Layout::Dr;
-        self.fan_rpm_regs = FAN_RPM_DR.to_vec();
-        self.control_out = DR_CHANNELS.iter().map(|c| c.out).collect();
-        self.control_cmd = DR_CHANNELS.iter().map(|c| c.cmd).collect();
-        self.control_mode = DR_CHANNELS.iter().map(|c| c.mode).collect();
-        self.control_mode_bit = DR_CHANNELS.iter().map(|c| c.mode_bit).collect();
-        self.control_rpm_idx = DR_CHANNELS.iter().map(|c| c.rpm_idx).collect();
+        self.fan_rpm_regs = FAN_RPM_DR;
+        self.channels = &DR_CHANNELS;
     }
 
     pub fn hwm_address(&self) -> u16 {
@@ -358,17 +260,26 @@ impl Nct668Device {
         self.fan_rpm_regs.len()
     }
 
-    pub fn control_slots(&self) -> Vec<(usize, u16)> {
-        self.control_out
-            .iter()
-            .enumerate()
-            .filter(|&(_, &r)| r != 0xFFFF)
-            .map(|(i, &r)| (i, r))
+    /// (control slot, paired fan index).
+    pub fn control_slots(&self) -> Vec<(usize, usize)> {
+        self.live_channels()
+            .map(|(slot, ch)| (slot, ch.rpm_idx))
             .collect()
     }
 
-    pub fn rpm_index_for_control(&self, control_slot: usize) -> Option<usize> {
-        self.control_rpm_idx.get(control_slot).copied().flatten()
+    fn live_channels(&self) -> impl Iterator<Item = (usize, Channel)> {
+        self.channels
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, ch)| Some((slot, (*ch)?)))
+    }
+
+    fn channel(&self, control_slot: usize) -> Result<Channel, String> {
+        self.channels
+            .get(control_slot)
+            .copied()
+            .flatten()
+            .ok_or_else(|| "control not available on this layout".into())
     }
 
     pub fn temp_sources(&self) -> Vec<TempSource> {
@@ -397,7 +308,7 @@ impl Nct668Device {
         }
     }
 
-    /// Caller must hold `IsaBusGuard` for the whole batch when using repeatedly.
+    /// Caller must hold the `ISA` bus guard for the whole batch when using repeatedly.
     fn read_byte(&self, address: u16) -> Result<u8, String> {
         let page = (address >> 8) as u8;
         let index = (address & 0xFF) as u8;
@@ -425,7 +336,7 @@ impl Nct668Device {
 
     /// Full HWM sample under **one** ISA/process lock (major poll speedup).
     pub fn sample_all(&self) -> Result<HwmSample, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(200));
+        let _g = ISA.acquire(Duration::from_millis(200));
         let mut sample = HwmSample::default();
 
         for ts in TEMP_REGS {
@@ -447,12 +358,8 @@ impl Nct668Device {
             sample.fans.push((i, rpm));
         }
 
-        for (slot, &reg) in self.control_out.iter().enumerate() {
-            if reg == 0xFFFF {
-                continue;
-            }
-            let value = self.read_byte(reg)?;
-            let duty = ((f64::from(value) / 2.55).round() as u8).min(100);
+        for (slot, ch) in self.live_channels() {
+            let duty = pwm_to_percent(self.read_byte(ch.out)?);
             sample.duties.push((slot, Some(duty)));
         }
 
@@ -465,7 +372,7 @@ impl Nct668Device {
     }
 
     pub fn read_temp_c(&self, reg: u16) -> Result<Option<f64>, String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         let value = self.read_byte(reg)? as i8;
         let half = (self.read_byte(reg.wrapping_add(1))? >> 7) & 1;
         let t = f64::from(value) + 0.5 * f64::from(half);
@@ -480,7 +387,7 @@ impl Nct668Device {
         if index >= self.fan_rpm_regs.len() {
             return Ok(None);
         }
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
+        let _g = ISA.acquire(Duration::from_millis(50));
         let reg = self.fan_rpm_regs[index];
         let high = self.read_byte(reg)?;
         let low = self.read_byte(reg + 1)?;
@@ -488,36 +395,25 @@ impl Nct668Device {
     }
 
     pub fn read_duty_percent(&self, control_slot: usize) -> Result<u8, String> {
-        let reg = *self
-            .control_out
-            .get(control_slot)
-            .ok_or_else(|| "control index out of range".to_string())?;
-        if reg == 0xFFFF {
-            return Err("control not available on this layout".into());
-        }
-        let _g = IsaBusGuard::acquire(Duration::from_millis(50));
-        let value = self.read_byte(reg)?;
-        Ok(((f64::from(value) / 2.55).round() as u8).min(100))
+        let ch = self.channel(control_slot)?;
+        let _g = ISA.acquire(Duration::from_millis(50));
+        Ok(pwm_to_percent(self.read_byte(ch.out)?))
     }
 
     pub fn set_duty_percent(&self, control_slot: usize, percent: u8) -> Result<(), String> {
-        let out = *self
-            .control_out
-            .get(control_slot)
-            .ok_or_else(|| "control index out of range".to_string())?;
-        if out == 0xFFFF {
-            return Err("control not available on this layout".into());
-        }
-        let percent = percent.min(100);
-        let pwm = ((f64::from(percent) * 2.55).round() as u16).min(255) as u8;
+        let ch = self.channel(control_slot)?;
+        let regs = ch.write.ok_or_else(|| {
+            format!("control {control_slot} is not software-mappable on this board (BIOS-only)")
+        })?;
+        let pwm = percent_to_pwm(percent);
 
-        let _g = IsaBusGuard::acquire_for_write(Duration::from_millis(1500))?;
+        let _g = ISA.acquire_for_write(Duration::from_millis(1500))?;
 
-        if let Some((mode, bit_mask, cmd)) = self.slot_mode_cmd(control_slot) {
+        {
             let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(saved @ None) = initial.get_mut(control_slot) {
                 // Save firmware command before the first manual write (restored on exit).
-                if self.read_byte(mode)? & bit_mask != 0 {
+                if self.read_byte(regs.mode)? & regs.mask != 0 {
                     // Left manual by an earlier run that could not restore (crash,
                     // kill, pre-v0.5.6 build): exit still hands it back to SmartFan.
                     tracing::info!(
@@ -525,26 +421,17 @@ impl Nct668Device {
                         "header already in manual mode before first write"
                     );
                 }
-                *saved = Some(self.read_byte(cmd)?);
+                *saved = Some(self.read_byte(regs.cmd)?);
             }
         }
 
-        match self.layout {
-            Layout::Classic => self.set_duty_classic(control_slot, true, pwm)?,
-            Layout::Dr => self.set_duty_dr(control_slot, true, pwm)?,
-        }
-
-        if let Ok(mut d) = self.duties.lock()
-            && control_slot < d.len()
-        {
-            d[control_slot] = percent;
-        }
+        self.write_duty(control_slot, regs, true, pwm)?;
 
         // Verify EC accepted (read OUT). BIOS may still reclaim later.
         thread::sleep(Duration::from_millis(80));
-        if let Ok(actual) = self.read_byte(out) {
-            let actual_pct = ((f64::from(actual) / 2.55).round() as i16 - percent as i16).abs();
-            if actual_pct > 8 {
+        if let Ok(actual) = self.read_byte(ch.out) {
+            let diff = i16::from(pwm_to_percent(actual)) - i16::from(percent.min(100));
+            if diff.abs() > 8 {
                 tracing::warn!(
                     control_slot,
                     percent,
@@ -561,17 +448,15 @@ impl Nct668Device {
     /// always cleared, not restored: an earlier run may have left it set, and
     /// restoring that would keep the header pinned. **Writes hardware.**
     pub fn restore_auto(&self) -> Result<(), String> {
-        let _g = IsaBusGuard::acquire(Duration::from_millis(1500));
+        let _g = ISA.acquire(Duration::from_millis(1500));
         let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
         let mut first_err = None;
         for (slot, saved) in initial.iter_mut().enumerate() {
             let Some(cmd) = *saved else {
                 continue;
             };
-            let res = match self.layout {
-                Layout::Classic => self.set_duty_classic(slot, false, cmd),
-                Layout::Dr => self.set_duty_dr(slot, false, cmd),
-            };
+            let regs = self.channel(slot)?.write;
+            let res = regs.map_or(Ok(()), |regs| self.write_duty(slot, regs, false, cmd));
             match res {
                 Ok(()) => {
                     tracing::info!(slot, "control handed back to SmartFan");
@@ -585,59 +470,40 @@ impl Nct668Device {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// (mode register, manual-bit mask, command register) for a software-mappable slot.
-    fn slot_mode_cmd(&self, control_slot: usize) -> Option<(u16, u8, u16)> {
-        let cmd = *self.control_cmd.get(control_slot)?;
-        let mode = *self.control_mode.get(control_slot)?;
-        let bit = *self.control_mode_bit.get(control_slot)?;
-        if cmd == 0xFFFF || mode == 0xFFFF || !(0..8).contains(&bit) {
-            return None;
+    /// Program one channel. `manual = false` clears the manual bit (hands the header
+    /// back to SmartFan).
+    fn write_duty(
+        &self,
+        slot: usize,
+        regs: WriteRegs,
+        manual: bool,
+        pwm: u8,
+    ) -> Result<(), String> {
+        match self.layout {
+            Layout::Classic => self.set_duty_classic(regs, manual, pwm),
+            Layout::Dr => self.set_duty_dr(slot, regs, manual, pwm),
         }
-        Some((mode, 1u8 << bit, cmd))
     }
 
-    fn set_duty_classic(&self, control_slot: usize, manual: bool, pwm: u8) -> Result<(), String> {
-        if control_slot >= 8 {
-            return Err("classic layout only has controls 0..7".into());
-        }
+    fn set_duty_classic(&self, regs: WriteRegs, manual: bool, pwm: u8) -> Result<(), String> {
         self.write_byte(FAN_PWM_REQUEST, FAN_CFG_REQ)?;
         thread::sleep(Duration::from_millis(50));
-        let mode = self.read_byte(FAN_CONTROL_MODE_PRIMARY)?;
-        let bit_mask = 1u8 << control_slot;
-        let mode = if manual {
-            mode | bit_mask
-        } else {
-            mode & !bit_mask
-        };
-        self.write_byte(FAN_CONTROL_MODE_PRIMARY, mode)?;
-        self.write_byte(FAN_PWM_CMD_PRIMARY[control_slot], pwm)?;
+        self.update_byte(regs.mode, !regs.mask, if manual { regs.mask } else { 0 })?;
+        self.write_byte(regs.cmd, pwm)?;
         self.write_byte(FAN_PWM_REQUEST, FAN_CFG_DONE)?;
         thread::sleep(Duration::from_millis(50));
         Ok(())
     }
 
     /// LHM / Linux-style fan configuration phase for NCT6687DR.
-    /// `manual = false` clears the manual bit (hands the header back to SmartFan).
-    fn set_duty_dr(&self, control_slot: usize, manual: bool, pwm: u8) -> Result<(), String> {
-        let cmd = *self
-            .control_cmd
-            .get(control_slot)
-            .ok_or_else(|| "no cmd reg".to_string())?;
-        let mode = *self
-            .control_mode
-            .get(control_slot)
-            .ok_or_else(|| "no mode reg".to_string())?;
-        let bit = self
-            .control_mode_bit
-            .get(control_slot)
-            .copied()
-            .unwrap_or(-1);
-        if cmd == 0xFFFF || mode == 0xFFFF || bit < 0 {
-            return Err(format!(
-                "control {control_slot} is not software-mappable on this board (BIOS-only / unused)"
-            ));
-        }
-        let bit_mask = 1u8 << (bit as u8);
+    fn set_duty_dr(
+        &self,
+        control_slot: usize,
+        regs: WriteRegs,
+        manual: bool,
+        pwm: u8,
+    ) -> Result<(), String> {
+        let WriteRegs { cmd, mode, mask } = regs;
 
         // Retry up to 3 times if EC rejects config (INVALID bit)
         let mut confirmed = false;
@@ -646,7 +512,7 @@ impl Nct668Device {
                 tracing::debug!(attempt, "fan cfg phase start timeout");
             }
             // Set (or clear) manual-mode bit, write PWM command (not the OUT sensor reg)
-            self.update_byte(mode, !bit_mask, if manual { bit_mask } else { 0 })?;
+            self.update_byte(mode, !mask, if manual { mask } else { 0 })?;
             self.write_byte(cmd, pwm)?;
             if self.complete_fan_cfg_update()? {
                 confirmed = true;

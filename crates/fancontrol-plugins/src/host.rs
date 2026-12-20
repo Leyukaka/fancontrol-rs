@@ -77,10 +77,6 @@ impl HostSensorProvider {
         p
     }
 
-    pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Ordering::Relaxed);
-    }
-
     fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
