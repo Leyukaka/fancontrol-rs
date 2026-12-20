@@ -160,7 +160,7 @@ impl CurveId {
 }
 
 /// A named fan curve with optional hysteresis / response settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FanCurve {
     pub id: CurveId,
     pub name: String,
@@ -257,7 +257,7 @@ impl std::fmt::Display for ProfileId {
 }
 
 /// A complete configuration: named curves + control→curve assignments.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub id: ProfileId,
     pub name: String,

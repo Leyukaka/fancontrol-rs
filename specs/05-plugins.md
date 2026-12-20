@@ -17,6 +17,7 @@ pub trait Provider: Send + Sync {
     // Fan outputs, optional:
     fn controls(&self) -> Vec<ControlDescriptor>;
     fn set_duty(&self, id: &ControlId, percent: u8) -> Result<(), ProviderError>;
+    fn release(&self, id: &ControlId) -> Result<(), ProviderError>; // one fan back to the BIOS
     fn restore_auto(&self) -> Result<(), ProviderError>;
 }
 ```

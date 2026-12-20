@@ -18,7 +18,6 @@ pub const FAILSAFE_AFTER_MISSING_STEPS: u32 = 3;
 #[derive(Debug, Clone, Default)]
 pub struct ControlStepResult {
     pub duties: HashMap<String, u8>,
-    pub temps: HashMap<String, f64>,
     pub errors: Vec<String>,
 }
 
@@ -47,10 +46,7 @@ pub fn evaluate_profile_step_at(
     states: &mut HashMap<String, CurveEvalState>,
     now: Instant,
 ) -> ControlStepResult {
-    let mut result = ControlStepResult {
-        temps: temps.clone(),
-        ..Default::default()
-    };
+    let mut result = ControlStepResult::default();
 
     for (control_id, curve_id) in &profile.assignments {
         let Some(curve) = profile.find_curve(curve_id) else {

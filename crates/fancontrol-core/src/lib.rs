@@ -6,6 +6,7 @@
 pub mod channel_map;
 pub mod config;
 pub mod control_loop;
+pub mod controller;
 pub mod curve;
 pub mod error;
 pub mod models;
@@ -19,6 +20,7 @@ pub use control_loop::{
     ControlStepResult, FAILSAFE_AFTER_MISSING_STEPS, FAILSAFE_DUTY, evaluate_profile_step,
     evaluate_profile_step_at,
 };
+pub use controller::{ControlConfig, Controller};
 pub use curve::{CurveEvalState, apply_response_time, evaluate_curve};
 pub use error::{CoreError, Result};
 pub use models::{

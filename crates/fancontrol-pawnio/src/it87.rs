@@ -5,7 +5,7 @@
 //! LibreHardwareMonitor `IT87XX.cs` (MPL-2.0).
 
 use crate::bus_mutex::ISA;
-use crate::device::{HwmSample, percent_to_pwm, pwm_to_percent};
+use crate::device::{HwmSample, first_error, percent_to_pwm, pwm_to_percent};
 use crate::gigabyte_ec::GigabyteEc;
 use crate::lpcio::LpcIo;
 use crate::superio::{DetectedChip, SuperIoChip, TempSource};
@@ -457,60 +457,99 @@ impl It87Device {
         Ok(())
     }
 
-    /// Write back firmware PWM registers saved before our first manual write,
-    /// returning every touched header to BIOS SmartFan / SmartGuardian. **Writes hardware.**
+    /// Hand one control back to BIOS SmartGuardian. **Writes hardware.**
+    pub fn release(&self, index: usize) -> Result<(), String> {
+        let _g = ISA.acquire_for_write(Duration::from_millis(1000))?;
+        if self.profile.requires_bank_select && !self.select_bank(0)? {
+            return Err("ITE bank 0 select failed".into());
+        }
+        {
+            let initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
+            let others_held = initial
+                .iter()
+                .enumerate()
+                .any(|(i, saved)| i != index && saved.is_some());
+            // The Gigabyte EC pause is chip-wide. A header the EC drove by rewriting a
+            // fixed duty would stay pinned there until the EC runs again.
+            if others_held
+                && self.paused_ec().is_some()
+                && initial
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|saved| saved.pwm_ctrl & 0x80 == 0)
+            {
+                return Err(format!(
+                    "ctrl{index}: the board firmware drives this header only once every \
+                     fan on the same chip is handed back"
+                ));
+            }
+        }
+        self.restore_slot(index)?;
+        self.resume_ec_if_idle()
+    }
+
+    /// Hand every touched control back to BIOS SmartGuardian. **Writes hardware.**
     pub fn restore_auto(&self) -> Result<(), String> {
         let _g = ISA.acquire(Duration::from_millis(1000));
         if self.profile.requires_bank_select {
             let _ = self.select_bank(0);
         }
+        let slots = first_error((0..self.profile.control_count).map(|i| self.restore_slot(i)));
+        let ec = self.paused_ec().map_or(Ok(()), |ec| ec.restore());
+        slots.and(ec.map_err(|e| format!("gigabyte_ec: {e}")))
+    }
+
+    /// Gigabyte EC handle, once a write had to pause its fan control.
+    fn paused_ec(&self) -> Option<&GigabyteEc> {
+        self.gigabyte_ec.get()?.as_ref()
+    }
+
+    /// Let the Gigabyte EC drive the chip again when we hold none of its headers.
+    fn resume_ec_if_idle(&self) -> Result<(), String> {
+        let initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
+        match self.paused_ec() {
+            Some(ec) if initial.iter().all(Option::is_none) => {
+                ec.restore().map_err(|e| format!("gigabyte_ec: {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Write back the firmware PWM registers saved before our first write.
+    fn restore_slot(&self, index: usize) -> Result<(), String> {
         let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
-        let mut first_err = None;
-        let mut any_restored = false;
-        for (index, slot) in initial.iter_mut().enumerate() {
-            let Some(saved) = *slot else { continue };
-            any_restored = true;
-            let res = (|| -> Result<(), String> {
-                let fan_main_ctrl = if index < 3 {
-                    self.read_byte(FAN_MAIN_CTRL_REG)?
-                } else {
-                    None
-                };
-                self.write_byte(self.profile.pwm_ctrl_regs[index], saved.pwm_ctrl)?;
-                if index < 3
-                    && let Some(cur) = fan_main_ctrl
-                {
-                    let is_enabled = (cur & (1 << index)) != 0;
-                    if is_enabled != saved.output_mode_enabled {
-                        self.write_byte(FAN_MAIN_CTRL_REG, cur ^ (1 << index))?;
-                    }
-                }
-                if self.profile.has_ext_reg {
-                    self.write_byte(FAN_PWM_CTRL_EXT_REG[index], saved.pwm_ext)?;
-                }
-                Ok(())
-            })();
-            match res {
-                Ok(()) => {
-                    tracing::info!(
-                        chip = format_args!("0x{:04X}", self.chip_id),
-                        index,
-                        "ITE control handed back to BIOS"
-                    );
-                    *slot = None;
-                }
-                Err(e) => {
-                    first_err.get_or_insert(format!("ctrl{index}: {e}"));
-                }
+        let Some(saved) = initial.get(index).copied().flatten() else {
+            return Ok(());
+        };
+        self.write_saved(index, saved)
+            .map_err(|e| format!("ctrl{index}: {e}"))?;
+        tracing::info!(
+            chip = format_args!("0x{:04X}", self.chip_id),
+            index,
+            "ITE control handed back to BIOS"
+        );
+        initial[index] = None;
+        Ok(())
+    }
+
+    fn write_saved(&self, index: usize, saved: SavedPwmState) -> Result<(), String> {
+        let fan_main_ctrl = if index < 3 {
+            self.read_byte(FAN_MAIN_CTRL_REG)?
+        } else {
+            None
+        };
+        self.write_byte(self.profile.pwm_ctrl_regs[index], saved.pwm_ctrl)?;
+        if let Some(cur) = fan_main_ctrl {
+            let is_enabled = (cur & (1 << index)) != 0;
+            if is_enabled != saved.output_mode_enabled {
+                self.write_byte(FAN_MAIN_CTRL_REG, cur ^ (1 << index))?;
             }
         }
-        if any_restored
-            && let Some(Some(ec)) = self.gigabyte_ec.get()
-            && let Err(e) = ec.restore()
-        {
-            first_err.get_or_insert(format!("gigabyte_ec: {e}"));
+        if self.profile.has_ext_reg {
+            self.write_byte(FAN_PWM_CTRL_EXT_REG[index], saved.pwm_ext)?;
         }
-        first_err.map_or(Ok(()), Err)
+        Ok(())
     }
 }
 

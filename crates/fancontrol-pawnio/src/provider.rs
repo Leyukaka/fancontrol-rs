@@ -311,6 +311,16 @@ impl Provider for PawnioProvider {
             .map_err(ProviderError::Io)
     }
 
+    fn release(&self, id: &ControlId) -> Result<(), ProviderError> {
+        let (dev, slot) = self
+            .control(id)
+            .ok_or_else(|| ProviderError::ControlNotFound(id.to_string()))?;
+        if !self.write_enabled {
+            return Ok(());
+        }
+        dev.release(slot).map_err(ProviderError::Io)
+    }
+
     fn restore_auto(&self) -> Result<(), ProviderError> {
         if !self.write_enabled {
             return Ok(());

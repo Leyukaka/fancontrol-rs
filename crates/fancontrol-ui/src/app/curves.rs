@@ -6,10 +6,7 @@ impl FanApp {
     /// Input temperature and applied duty for the selected curve's marker: the fan
     /// using it with the hottest input (same resolution as the control loop), else
     /// the CPU temp and no applied duty.
-    pub(super) fn selected_curve_input(
-        &self,
-        snap: &crate::poll::Snapshot,
-    ) -> (Option<f64>, Option<u8>) {
+    pub(super) fn selected_curve_input(&self, snap: &Snapshot) -> (Option<f64>, Option<u8>) {
         let Some(curve) = self.profile.curves.get(self.selected_curve) else {
             return (snap.cpu_temp, None);
         };
@@ -37,7 +34,11 @@ impl FanApp {
             .max_by(|a, b| a.1.total_cmp(&b.1));
         match hottest {
             Some((ctrl, input)) => {
-                let applied = self.curve_states.get(ctrl).and_then(|s| s.applied_duty);
+                let applied = snap
+                    .controls
+                    .iter()
+                    .find(|c| c.id == *ctrl)
+                    .and_then(|c| c.curve_duty);
                 (Some(input), applied)
             }
             None => (snap.cpu_temp, None),
@@ -53,7 +54,7 @@ impl FanApp {
             .unwrap_or_default()
     }
 
-    pub(super) fn ui_curves_panel(&mut self, ui: &mut egui::Ui, snap: &crate::poll::Snapshot) {
+    pub(super) fn ui_curves_panel(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let (live_temp, applied_duty) = self.selected_curve_input(snap);
         ui.horizontal(|ui| {
             ui.heading(t!("curves_panel.heading").to_string());
@@ -74,7 +75,6 @@ impl FanApp {
                         {
                             self.profile = p;
                             self.selected_curve = 0;
-                            self.curve_states.clear();
                             self.profile_status =
                                 Some(t!("curves_panel.loaded_status", id = id).to_string());
                             self.settings.last_profile_id = Some(id.clone());
@@ -136,8 +136,7 @@ impl FanApp {
                 .button(t!("curves_panel.apply_now").to_string())
                 .clicked()
             {
-                let s = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
-                self.apply_curves_from_snapshot(&s);
+                self.apply_curves_once();
                 self.profile_status = Some(t!("curves_panel.curves_applied_once").to_string());
             }
         });

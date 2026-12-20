@@ -1,6 +1,6 @@
 //! Hardware port: what a sensor / fan backend offers to the rest of the app.
 
-use crate::models::{ControlDescriptor, ControlId, SensorDescriptor};
+use crate::models::{ControlDescriptor, ControlId, SensorDescriptor, SensorKind};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,17 @@ pub struct Sample {
     pub errors: Vec<String>,
 }
 
+impl Sample {
+    /// The temperature readings only (curve input).
+    pub fn temperatures(&self, sensors: &[SensorDescriptor]) -> HashMap<String, f64> {
+        sensors
+            .iter()
+            .filter(|s| s.kind == SensorKind::Temperature)
+            .filter_map(|s| Some((s.id.to_string(), *self.sensors.get(s.id.as_str())?)))
+            .collect()
+    }
+}
+
 /// A source of sensor readings, optionally with controllable fan outputs.
 pub trait Provider: Send + Sync {
     /// Short stable name (e.g. `"mock"`, `"pawnio"`).
@@ -47,6 +58,12 @@ pub trait Provider: Send + Sync {
 
     /// Set duty cycle 0..=100 (%).
     fn set_duty(&self, id: &ControlId, _percent: u8) -> Result<(), ProviderError> {
+        Err(ProviderError::ControlNotFound(id.to_string()))
+    }
+
+    /// Hand one control back to firmware; a later [`Self::set_duty`] takes it again.
+    /// No-op for a control this provider has not written.
+    fn release(&self, id: &ControlId) -> Result<(), ProviderError> {
         Err(ProviderError::ControlNotFound(id.to_string()))
     }
 
@@ -105,9 +122,26 @@ impl ProviderRegistry {
                 "{id}: controls were handed back to firmware (shutting down)"
             )));
         }
-        let percent = percent.min(100);
+        self.on_owner(id, |p| p.set_duty(id, percent.min(100)))
+    }
+
+    /// Hand one control back to firmware. Nothing left to do after [`Self::restore_all`].
+    pub fn release(&self, id: &ControlId) -> Result<(), ProviderError> {
+        let _gate = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
+        if self.released.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.on_owner(id, |p| p.release(id))
+    }
+
+    /// Run `op` on the provider that knows `id`.
+    fn on_owner(
+        &self,
+        id: &ControlId,
+        op: impl Fn(&dyn Provider) -> Result<(), ProviderError>,
+    ) -> Result<(), ProviderError> {
         for p in &self.providers {
-            match p.set_duty(id, percent) {
+            match op(p.as_ref()) {
                 Err(ProviderError::ControlNotFound(_)) => continue,
                 done => return done,
             }

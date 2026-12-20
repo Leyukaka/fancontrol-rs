@@ -60,8 +60,9 @@ Workspace version: **0.7.7** (see root `Cargo.toml`).
 
 ### 4. Concurrency
 
-- UI poll thread for HWM `sample_all` batch reads.
-- Write queue off the UI thread for PWM.
+- One hardware thread (`fancontrol-ui` `poll.rs`) reads every sensor, runs the core `Controller` (curves, manual duties, hand-back to the BIOS) and writes PWM. Fan control therefore does not depend on the window or its repaints; the UI sends commands and shows the published snapshot.
+- If that thread stops publishing for 5 s (driver call that never returns, panic), the top bar and the tray icon say so. A blocked driver call keeps the bus lock, so no software failsafe is possible in that state.
+- The CLI `run` command drives the same `Controller` from a plain loop.
 - Process-level ISA / SIO locking in pawnio path (see AGENTS / code).
 
 ### 5. Data flow
@@ -73,10 +74,10 @@ Hardware (PawnIO) + Host (nvidia-smi / storage IOCTL) + Mock
         ↓
    Core (curve evaluation, profiles) + MetricSample batch
         ↓
-   UI (display + user input) / CLI
+   Controller (hardware thread) → snapshot → UI (display) / CLI
    Metric sinks: SQLite / OTEL (opt-in, background)
         ↓
-   Write queue → ProviderRegistry::set_duty  (only if allow_hw_write)
+   Controller → ProviderRegistry::set_duty / release  (only if writes are allowed)
 ```
 
 Metrics details: `specs/07-metrics-telemetry.md`.

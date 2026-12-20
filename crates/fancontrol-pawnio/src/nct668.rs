@@ -8,7 +8,7 @@
 //! command → done), writes look like they "snap back" to a BIOS curve (e.g. 60%).
 
 use crate::bus_mutex::ISA;
-use crate::device::{ControlSlot, HwmSample, percent_to_pwm, pwm_to_percent};
+use crate::device::{ControlSlot, HwmSample, first_error, percent_to_pwm, pwm_to_percent};
 use crate::lpcio::LpcIo;
 use crate::superio::{DetectedChip, SuperIoChip, TempSource};
 use std::sync::Mutex;
@@ -138,7 +138,7 @@ pub struct Nct668Device {
     channels: &'static [Option<Channel>],
     fan_rpm_regs: &'static [u16],
     /// Firmware pwm command saved before our first write per control slot,
-    /// written back by [`Self::restore_auto`] (which always clears the manual bit).
+    /// written back by [`Self::restore_slot`] (which always clears the manual bit).
     initial: Mutex<Vec<Option<u8>>>,
 }
 
@@ -415,31 +415,38 @@ impl Nct668Device {
         Ok(())
     }
 
-    /// Clear the manual bit and write back the command saved before our first
-    /// write, returning every touched control to BIOS SmartFan. The manual bit is
-    /// always cleared, not restored: an earlier run may have left it set, and
-    /// restoring that would keep the header pinned. **Writes hardware.**
+    /// Hand one control back to BIOS SmartFan. **Writes hardware.**
+    pub fn release(&self, control_slot: usize) -> Result<(), String> {
+        let _g = ISA.acquire_for_write(Duration::from_millis(1500))?;
+        self.restore_slot(control_slot)
+    }
+
+    /// Hand every touched control back to BIOS SmartFan. **Writes hardware.**
     pub fn restore_auto(&self) -> Result<(), String> {
         let _g = ISA.acquire(Duration::from_millis(1500));
+        first_error((0..self.channels.len()).map(|slot| self.restore_slot(slot)))
+    }
+
+    /// Clear the manual bit and rewrite the saved firmware command. The bit is always
+    /// cleared, not restored: an earlier run may have left it set, and restoring that
+    /// would keep the header pinned.
+    fn restore_slot(&self, slot: usize) -> Result<(), String> {
         let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
-        let mut first_err = None;
-        for (slot, saved) in initial.iter_mut().enumerate() {
-            let Some(cmd) = *saved else {
-                continue;
-            };
-            let regs = self.channel(slot)?.write;
-            let res = regs.map_or(Ok(()), |regs| self.write_duty(slot, regs, false, cmd));
-            match res {
-                Ok(()) => {
-                    tracing::info!(slot, "control handed back to SmartFan");
-                    *saved = None;
-                }
-                Err(e) => {
-                    first_err.get_or_insert(format!("ctrl{slot}: {e}"));
-                }
-            }
-        }
-        first_err.map_or(Ok(()), Err)
+        let Some(cmd) = initial.get(slot).copied().flatten() else {
+            return Ok(());
+        };
+        let Some(regs) = self.channel(slot)?.write else {
+            return Ok(());
+        };
+        self.write_duty(slot, regs, false, cmd)
+            .and_then(|()| match self.read_byte(regs.mode)? & regs.mask {
+                0 => Ok(()),
+                _ => Err("the EC kept the header in manual mode".into()),
+            })
+            .map_err(|e| format!("ctrl{slot}: {e}"))?;
+        tracing::info!(slot, "control handed back to SmartFan");
+        initial[slot] = None;
+        Ok(())
     }
 
     /// Program one channel. `manual = false` clears the manual bit (hands the header

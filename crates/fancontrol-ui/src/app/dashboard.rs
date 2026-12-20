@@ -3,7 +3,7 @@
 use super::*;
 
 impl FanApp {
-    pub(super) fn ui_temps_column(&mut self, ui: &mut egui::Ui, snap: &crate::poll::Snapshot) {
+    pub(super) fn ui_temps_column(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.heading(t!("dashboard.temperatures").to_string());
         ui.separator();
         egui::ScrollArea::vertical()
@@ -23,7 +23,7 @@ impl FanApp {
             });
     }
 
-    pub(super) fn ui_fans_column(&mut self, ui: &mut egui::Ui, snap: &crate::poll::Snapshot) {
+    pub(super) fn ui_fans_column(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.heading(t!("dashboard.fans").to_string());
         ui.separator();
         egui::ScrollArea::vertical().id_salt("fans").show(ui, |ui| {
@@ -50,7 +50,7 @@ impl FanApp {
         });
     }
 
-    pub(super) fn ui_controls_column(&mut self, ui: &mut egui::Ui, snap: &crate::poll::Snapshot) {
+    pub(super) fn ui_controls_column(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.heading(t!("dashboard.controls").to_string());
         ui.separator();
         egui::ScrollArea::vertical()
@@ -111,19 +111,29 @@ impl FanApp {
                                         .unwrap_or(aid.as_str())
                                         .to_string()
                                 })
-                                .unwrap_or_else(|| t!("dashboard.none").to_string());
+                                .unwrap_or_else(|| {
+                                    if c.manual {
+                                        t!("dashboard.manual").to_string()
+                                    } else {
+                                        t!("dashboard.no_curve").to_string()
+                                    }
+                                });
                             egui::ComboBox::from_id_salt(format!("asg-{}", c.id))
                                 .selected_text(cur)
                                 .show_ui(ui, |ui| {
                                     if ui
                                         .selectable_label(
-                                            !self.profile.assignments.contains_key(&c.id),
-                                            t!("dashboard.none").to_string(),
+                                            !self.profile.assignments.contains_key(&c.id)
+                                                && !c.manual,
+                                            t!("dashboard.no_curve").to_string(),
                                         )
                                         .clicked()
                                     {
                                         self.profile.assignments.remove(&c.id);
                                         self.profile.sensor_bindings.remove(&c.id);
+                                        self.sync_control();
+                                        self.send(Command::Release(c.id.clone()));
+                                        self.user_lock_until.remove(&c.id);
                                     }
                                     let curve_opts: Vec<(String, String)> = self
                                         .profile
@@ -203,19 +213,13 @@ impl FanApp {
 
                             let locked = self.is_user_locked(&c.id);
                             let hw_duty = c.duty.unwrap_or(0);
-                            let holding = self
-                                .echo_hold_until
-                                .get(&c.id)
-                                .is_some_and(|t| Instant::now() < *t);
-                            if let Some(d) = c.duty.filter(|_| !locked && !holding) {
+                            if let Some(d) = c.duty.filter(|_| !locked) {
                                 self.slider_state.insert(c.id.clone(), f32::from(d));
                             }
                             let mut value =
                                 *self.slider_state.get(&c.id).unwrap_or(&f32::from(hw_duty));
 
-                            let enabled = c.writable
-                                && !self.show_writes_consent
-                                && (self.allow_hw_write || c.id.starts_with("mock."));
+                            let enabled = c.writable && self.can_write();
 
                             if c.duty.is_none() {
                                 ui.weak(format!("duty {}", t!("common.na")));
@@ -236,7 +240,7 @@ impl FanApp {
                                 }
                                 // Write on release, or keyboard/click step without drag.
                                 if resp.drag_stopped() || (changed && !resp.dragged()) {
-                                    self.lock_user(&c.id, Duration::from_millis(1500));
+                                    self.lock_user(&c.id, Duration::from_millis(2000));
                                     self.queue_write(&c.id, value);
                                 }
                             });
@@ -257,7 +261,7 @@ impl FanApp {
         &mut self,
         ui: &mut egui::Ui,
         control_id: &str,
-        snap: &crate::poll::Snapshot,
+        snap: &Snapshot,
         bound_id: &str,
     ) {
         let extras = self

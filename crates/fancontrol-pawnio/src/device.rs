@@ -13,6 +13,11 @@ pub(crate) fn pwm_to_percent(raw: u8) -> u8 {
     (f64::from(raw) / 2.55).round() as u8
 }
 
+/// Run every step, even after a failure, and keep the first error.
+pub(crate) fn first_error(results: impl Iterator<Item = Result<(), String>>) -> Result<(), String> {
+    results.reduce(Result::and).unwrap_or(Ok(()))
+}
+
 /// One fan header output.
 #[derive(Debug, Clone, Copy)]
 pub struct ControlSlot {
@@ -108,6 +113,16 @@ impl SuperIoDevice {
             Self::Banked(d) => d.set_duty_percent(control_slot, percent),
             Self::Nct668(d) => d.set_duty_percent(control_slot, percent),
             Self::It87(d) => d.set_duty_percent(control_slot, percent),
+        }
+    }
+
+    /// Hand one control back to BIOS SmartFan (no-op if we never wrote it).
+    /// **Writes hardware.**
+    pub fn release(&self, control_slot: usize) -> Result<(), String> {
+        match self {
+            Self::Banked(d) => d.release(control_slot),
+            Self::Nct668(d) => d.release(control_slot),
+            Self::It87(d) => d.release(control_slot),
         }
     }
 

@@ -10,13 +10,12 @@
 
 use clap::{Parser, Subcommand};
 use fancontrol_core::{
-    ChannelMap, ControlId, CurveEvalState, FanCurve, Profile, ProviderRegistry, SensorKind,
-    evaluate_curve, evaluate_profile_step, load_profile, save_profile,
+    ChannelMap, ControlConfig, ControlId, Controller, CurveEvalState, FanCurve, Profile,
+    ProviderRegistry, SensorKind, evaluate_curve, load_profile, save_profile,
 };
 use fancontrol_pawnio::PawnioProvider;
 use fancontrol_plugins::{HostSensorProvider, MockProvider};
 use fancontrol_ui::BackendStatus;
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -480,7 +479,6 @@ fn main() -> anyhow::Result<()> {
             let reg = Arc::new(cli_registry(allow_hw_write && do_apply));
             let _restore = do_apply.then(|| FirmwareRestoreGuard::install(&reg));
             let profile = load_profile(&profile)?;
-            let mut states: HashMap<String, CurveEvalState> = HashMap::new();
             // Run for `seconds` of wall time, whatever the interval (it used to run
             // `seconds` iterations, i.e. seconds * interval_ms plus read time).
             let deadline = Instant::now() + Duration::from_secs(seconds.max(1));
@@ -489,28 +487,24 @@ fn main() -> anyhow::Result<()> {
                 "Running profile '{}' for {seconds}s (interval={interval_ms}ms mode={mode})",
                 profile.name
             );
+            let config = ControlConfig {
+                profile,
+                curves_on: true,
+                writes: do_apply,
+            };
+            let mut controller = Controller::new(Arc::clone(&reg), config);
             let mut i: u64 = 0;
             while Instant::now() < deadline {
-                let mut temps = reg.sample().sensors;
-                let temp_ids: HashSet<String> = reg
-                    .sensors()
-                    .into_iter()
-                    .filter(|s| s.kind == SensorKind::Temperature)
-                    .map(|s| s.id.as_str().to_string())
-                    .collect();
-                temps.retain(|id, _| temp_ids.contains(id));
-                let step = evaluate_profile_step(&profile, &temps, &mut states);
+                let temps = reg.sample().temperatures(&reg.sensors());
+                let step = controller.tick(&temps, Instant::now());
                 for err in &step.errors {
                     eprintln!("  warn: {err}");
                 }
                 for (ctrl, duty) in &step.duties {
-                    if !do_apply {
-                        println!("  t={i:03} {ctrl} → {duty}% (dry-run)");
-                    } else {
-                        match reg.set_duty(&ControlId::new(ctrl.clone()), *duty) {
-                            Ok(()) => println!("  t={i:03} {ctrl} → {duty}%"),
-                            Err(e) => eprintln!("  t={i:03} {ctrl} set failed: {e}"),
-                        }
+                    match controller.errors().get(ctrl) {
+                        Some(e) => eprintln!("  t={i:03} {ctrl} set failed: {e}"),
+                        None if do_apply => println!("  t={i:03} {ctrl} → {duty}%"),
+                        None => println!("  t={i:03} {ctrl} → {duty}% (dry-run)"),
                     }
                 }
                 if step.duties.is_empty() {

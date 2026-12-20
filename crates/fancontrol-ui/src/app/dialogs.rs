@@ -182,7 +182,7 @@ impl FanApp {
             Ok(()) => {
                 // Elevated child is running - leave the non-elevated process
                 // (`process::exit` skips `on_exit`, so hand fans back first).
-                self.reg.restore_all();
+                restore_fans(&self.reg, EXIT_RESTORE_TIMEOUT);
                 std::process::exit(0);
             }
             Err(crate::elevation::ElevateError::Cancelled) => {

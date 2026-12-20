@@ -7,18 +7,19 @@ use crate::curve_editor::show_curve_editor;
 use crate::gpu_panel::show_gpu_panel;
 use crate::graph::{GraphSeries, TempHistory, ThermalSignal, show_temp_graph};
 use crate::i18n::{SUPPORTED, display_name_for, resolve_startup_locale};
-use crate::poll::{SharedMap, SharedSnapshot, spawn_poller};
+use crate::poll::{
+    Command, HARDWARE_THREAD, SharedMap, SharedSnapshot, Snapshot, spawn_hardware_thread,
+};
 use crate::settings::{SHADER_FPS_ALLOWED, UiSettings};
 use crate::shaders::{GraphStyle, ShaderGallery, show_shader_panel};
 use crate::theme::{self, ThemeChoice};
 use crate::tray::{AppTray, TrayCommand, TrayState};
 use crate::update_check::{UpdateChecker, UpdateStatus};
-use crate::write_queue::WriteQueue;
 use eframe::egui;
 use fancontrol_core::{
-    ChannelMap, CoreError, CurveEvalState, FanCurve, MetricSample, Profile, ProviderRegistry,
-    SensorKind, evaluate_profile_step, is_cpu_temp_candidate, list_profiles, load_profile,
-    resolve_curve_temp_sensor, save_profile,
+    ChannelMap, ControlConfig, CoreError, FanCurve, MetricSample, Profile, ProviderRegistry,
+    SensorKind, is_cpu_temp_candidate, list_profiles, load_profile, resolve_curve_temp_sensor,
+    save_profile,
 };
 use fancontrol_metrics::{
     MetricSink, OtlpSink, SqliteMetricsStore, SqliteStoreConfig, default_metrics_db_path,
@@ -26,6 +27,7 @@ use fancontrol_metrics::{
 use graph_area::DomainPanel;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,34 +87,40 @@ fn list_row(ui: &mut egui::Ui, label: &str, id: &str, value: impl FnOnce(&mut eg
     clicked
 }
 
-/// Hand fans back to BIOS SmartFan if the UI or a hardware worker thread panics
-/// (the GUI build has no console, so a panic is otherwise a silent exit with fans
-/// pinned at the last manual duty). Panics in unrelated helper threads (update
-/// check, …) keep fan control.
+/// Hand every fan back to the BIOS, giving up after `timeout`: a driver call that never
+/// returns keeps the bus lock, and waiting for it would hang the exit.
 ///
-/// The hook runs before unwinding, so a worker that panicked mid-write still
-/// holds the (non-reentrant) bus lock: restoring on this thread would deadlock.
-/// Restore on a fresh thread instead and wait a bounded time; if it is blocked on
-/// that lock it finishes once this thread unwinds and releases it.
+/// Runs on its own thread, so the panic hook can use it too. The hook runs before
+/// unwinding, and a hardware thread that panicked mid-write still holds the
+/// (non-reentrant) bus lock at that point; the restore then finishes once it unwinds.
+fn restore_fans(reg: &Arc<ProviderRegistry>, timeout: Duration) {
+    let reg = Arc::clone(reg);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("fancontrol-restore".into())
+        .spawn(move || {
+            reg.restore_all();
+            let _ = done_tx.send(());
+        });
+    if spawned.is_ok() && done_rx.recv_timeout(timeout).is_err() {
+        tracing::error!("fans not confirmed back under BIOS control in time");
+    }
+}
+
+/// Long enough for `restore_all` to wait out a slow write, restore, and try again.
+const EXIT_RESTORE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Hand fans back to BIOS SmartFan if the UI or the hardware thread panics (the GUI
+/// build has no console, so a panic is otherwise a silent exit with fans pinned at
+/// the last duty). Panics in unrelated helper threads (update check, …) keep fan control.
 fn install_restore_on_panic(reg: Arc<ProviderRegistry>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
         if matches!(
-            thread.name(),
-            Some("main" | "fancontrol-poll" | "fancontrol-write")
+            std::thread::current().name(),
+            Some("main" | HARDWARE_THREAD)
         ) {
-            let reg = Arc::clone(&reg);
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new()
-                .name("fancontrol-restore".into())
-                .spawn(move || {
-                    reg.restore_all();
-                    let _ = done_tx.send(());
-                });
-            if spawned.is_ok() {
-                let _ = done_rx.recv_timeout(Duration::from_secs(3));
-            }
+            restore_fans(&reg, Duration::from_secs(3));
         }
         previous(info);
     }));
@@ -132,7 +140,7 @@ fn curve_combo_label(curve: &FanCurve) -> &str {
 }
 
 /// Default curve sensor: live CPU seed, else first CPU-like temp, else NCT668x-style id.
-fn default_cpu_curve_sensor(snap: &crate::poll::Snapshot) -> String {
+fn default_cpu_curve_sensor(snap: &Snapshot) -> String {
     if let Some(id) = &snap.cpu_temp_id {
         return id.clone();
     }
@@ -183,12 +191,6 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
     host_enabled.store(settings.show_host_sensors, Ordering::Relaxed);
     let reg = Arc::new(registry);
     let map = Arc::new(Mutex::new(ChannelMap::load_or_seed().unwrap_or_default()));
-    let snapshot = spawn_poller(
-        Arc::clone(&reg),
-        Arc::clone(&map),
-        Duration::from_millis(750),
-    );
-    let writes = WriteQueue::start(Arc::clone(&reg));
     install_restore_on_panic(Arc::clone(&reg));
     let profile = load_or_create_default_profile(settings.last_profile_id.as_deref());
     if settings.last_profile_id.as_deref() != Some(profile.id.as_str()) {
@@ -202,6 +204,17 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
     };
     // First-run writes consent only when the process actually allows PWM.
     let show_writes_consent = allow_hw_write && !settings.writes_risk_acknowledged;
+    let control = ControlConfig {
+        profile: profile.clone(),
+        curves_on: settings.auto_apply_curves,
+        writes: allow_hw_write && !show_writes_consent,
+    };
+    let (snapshot, hardware) = spawn_hardware_thread(
+        Arc::clone(&reg),
+        Arc::clone(&map),
+        control.clone(),
+        Duration::from_millis(750),
+    );
     // v0.7: Neon becomes the default look, also for upgrades. A one-time notice
     // (see `show_neon_intro_dialog`) offers to switch back to the classic theme.
     if !settings.neon_intro_shown {
@@ -260,14 +273,13 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
         allow_hw_write,
         map,
         snapshot,
-        writes,
+        hardware,
+        control,
         status,
         settings,
         host_enabled,
         slider_state: HashMap::new(),
         user_lock_until: HashMap::new(),
-        echo_hold_until: HashMap::new(),
-        write_error: None,
         rename_id: None,
         rename_buf: String::new(),
         rename_is_control: false,
@@ -289,9 +301,6 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
         profile,
         profile_list: list_profiles().unwrap_or_default(),
         selected_curve: 0,
-        curve_states: HashMap::new(),
-        last_curve_apply: Instant::now() - Duration::from_secs(10),
-        last_applied_duty: HashMap::new(),
         profile_status: None,
         new_profile_name: "default".into(),
         pawnio_dialog,
@@ -374,7 +383,7 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
 
             // Wake the event loop at least twice a second even if a scheduled
             // repaint gets lost (seen after the Windows resize loop): keeps the UI,
-            // tray commands and curve apply alive whatever the window backend does.
+            // and tray commands alive whatever the window backend does.
             let ctx = cc.egui_ctx.clone();
             std::thread::Builder::new()
                 .name("repaint-watchdog".into())
@@ -406,17 +415,16 @@ struct FanApp {
     allow_hw_write: bool,
     map: SharedMap,
     snapshot: SharedSnapshot,
-    writes: WriteQueue,
+    hardware: Sender<Command>,
+    /// Configuration last sent to the hardware thread (see `sync_control`).
+    control: ControlConfig,
     status: BackendStatus,
     settings: UiSettings,
     /// Live gate for host GPU/SSD (Options toggle).
     host_enabled: Arc<AtomicBool>,
     slider_state: HashMap<String, f32>,
+    /// Keep the slider where the user put it until the hardware thread has caught up.
     user_lock_until: HashMap<String, Instant>,
-    /// Per control: keep the requested duty on the slider until this instant, so the
-    /// previous hardware reading (the EC echo lags a poll) does not snap it back.
-    echo_hold_until: HashMap<String, Instant>,
-    write_error: Option<String>,
     rename_id: Option<String>,
     rename_buf: String,
     rename_is_control: bool,
@@ -455,9 +463,6 @@ struct FanApp {
     profile: Profile,
     profile_list: Vec<String>,
     selected_curve: usize,
-    curve_states: HashMap<String, CurveEvalState>,
-    last_curve_apply: Instant,
-    last_applied_duty: HashMap<String, u8>,
     profile_status: Option<String>,
     new_profile_name: String,
     pawnio_dialog: Option<PawnioDialogKind>,
@@ -608,7 +613,7 @@ fn surface_status_action(
 
 impl eframe::App for FanApp {
     fn on_exit(&mut self) {
-        self.reg.restore_all();
+        restore_fans(&self.reg, EXIT_RESTORE_TIMEOUT);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -663,7 +668,7 @@ impl eframe::App for FanApp {
         }
         self.last_ui_pass = Instant::now();
         let ctx = ui.ctx().clone();
-        let snap = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+        let snap = self.latest();
 
         // Activity: one snapshot per frame; history configure only when window settings change
         // (done in Options / graph controls). Here we only push samples.
@@ -764,7 +769,13 @@ impl eframe::App for FanApp {
                     t!("top_bar.poll_error", error = err).to_string(),
                 );
             }
-            if let Some(err) = &self.write_error {
+            if snap.is_stale() {
+                ui.colored_label(
+                    theme::error(ui.visuals()),
+                    t!("top_bar.readings_stale").to_string(),
+                );
+            }
+            if let Some(err) = &snap.write_error {
                 ui.colored_label(
                     theme::error(ui.visuals()),
                     t!("top_bar.write_error", error = err).to_string(),
@@ -1580,12 +1591,10 @@ impl FanApp {
         let state = if self.pawnio_dialog.is_some() {
             TrayState::Error
         } else {
-            let snap_err = self
-                .snapshot
-                .lock()
-                .map(|g| g.error.is_some())
-                .unwrap_or(false);
-            if snap_err || self.write_error.is_some() {
+            let snap = self.latest();
+            if snap.is_stale() {
+                TrayState::Error
+            } else if snap.error.is_some() || snap.write_error.is_some() {
                 TrayState::Warning
             } else {
                 TrayState::Normal
@@ -1608,8 +1617,7 @@ impl FanApp {
                     self.tray_trim_at = None;
                 }
                 TrayCommand::ApplyDefaultProfile => {
-                    let snap = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
-                    self.apply_curves_from_snapshot(&snap);
+                    self.apply_curves_once();
                 }
                 TrayCommand::Exit => {
                     tracing::info!("tray Exit: closing the app");
@@ -1622,22 +1630,11 @@ impl FanApp {
 
     /// Per-tick work that must keep running while the window is hidden to tray:
     /// eframe skips `ui()` for a hidden root viewport and only calls `logic()`.
-    /// Drains write outcomes, records graph/metrics history and applies curves.
+    /// Forwards control changes and records graph/metrics history.
     fn background_tick(&mut self) {
         self.poll_csv_export();
-        // Drain write-queue outcomes before applying more curve steps.
-        for (id, duty) in self.writes.take_successes() {
-            self.last_applied_duty.insert(id, duty);
-            self.write_error = None;
-        }
-        for id in self.writes.take_failures() {
-            self.last_applied_duty.remove(&id);
-        }
-        if let Some(e) = self.writes.take_error() {
-            self.write_error = Some(e);
-        }
-
-        let snap = self.snapshot.lock().map(|g| g.clone()).unwrap_or_default();
+        self.sync_control();
+        let snap = self.latest();
 
         // One-shot seed: CPU/GPU (when known) as the initial multi-sensor graph selection.
         // `graph_sensor_ids_seeded` must start false for new installs (see settings Default).
@@ -1725,55 +1722,46 @@ impl FanApp {
         }
         self.histories
             .retain(|id, _| self.settings.graph_sensor_ids.contains(id));
-
-        // Auto-apply curves ~1 Hz when enabled + write allowed + consent accepted.
-        // Wait for the first real poll (tick 0 = empty default snapshot), else the
-        // missing-temperature failsafe would briefly blast every fan at startup.
-        if self.settings.auto_apply_curves
-            && snap.tick > 0
-            && self.allow_hw_write
-            && !self.show_writes_consent
-            && self.last_curve_apply.elapsed() >= Duration::from_millis(1000)
-        {
-            self.apply_curves_from_snapshot(&snap);
-            self.last_curve_apply = Instant::now();
-        }
     }
 
-    fn apply_curves_from_snapshot(&mut self, snap: &crate::poll::Snapshot) {
-        // Shared by auto-apply, "Apply now" and the tray entry: honour the consent
-        // dialog and a read-only session here so no caller can bypass them.
-        if self.show_writes_consent || snap.tick == 0 {
+    /// Latest published readings.
+    fn latest(&self) -> Snapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// May this session drive fans? Needs the user's consent and no read-only mode.
+    fn can_write(&self) -> bool {
+        self.allow_hw_write && !self.show_writes_consent
+    }
+
+    /// Tell the hardware thread about a changed profile, curve control or write gate.
+    fn sync_control(&mut self) {
+        let (curves_on, writes) = (self.settings.auto_apply_curves, self.can_write());
+        if self.control.profile == self.profile
+            && self.control.curves_on == curves_on
+            && self.control.writes == writes
+        {
             return;
         }
-        let mut temps: HashMap<String, f64> = snap
-            .temps
-            .iter()
-            .map(|(id, _, v)| (id.clone(), *v))
-            .collect();
-        // Ensure the live CPU candidate is present under its real id (CPUTIN/PECI/CPU).
-        if let (Some(id), Some(t)) = (&snap.cpu_temp_id, snap.cpu_temp) {
-            temps.entry(id.clone()).or_insert(t);
-        }
-        let step = evaluate_profile_step(&self.profile, &temps, &mut self.curve_states);
-        for (ctrl, duty) in step.duties {
-            if self.is_user_locked(&ctrl) {
-                continue;
-            }
-            if !self.allow_hw_write && !ctrl.starts_with("mock.") {
-                continue;
-            }
-            if self.last_applied_duty.get(&ctrl) == Some(&duty) {
-                continue;
-            }
-            // Do not mark applied until WriteQueue reports success (see take_successes).
-            self.writes.enqueue(&ctrl, duty);
-            self.hold_echo(&ctrl);
-            self.slider_state.insert(ctrl, f32::from(duty));
-        }
-        for e in step.errors {
-            tracing::debug!(error = %e, "curve apply");
-        }
+        self.control = ControlConfig {
+            profile: self.profile.clone(),
+            curves_on,
+            writes,
+        };
+        self.send(Command::Configure(self.control.clone()));
+    }
+
+    fn send(&self, command: Command) {
+        // Fails only once the hardware thread is gone, which `Snapshot::is_stale` reports.
+        let _ = self.hardware.send(command);
+    }
+
+    fn apply_curves_once(&mut self) {
+        self.sync_control();
+        self.send(Command::ApplyOnce);
     }
 
     fn poll_csv_export(&mut self) {
@@ -1811,22 +1799,9 @@ impl FanApp {
     }
 
     fn queue_write(&mut self, id: &str, duty: f32) {
-        if self.show_writes_consent {
-            return;
-        }
-        if !self.allow_hw_write && !id.starts_with("mock.") {
-            return;
-        }
+        self.sync_control();
         let percent = duty.round().clamp(0.0, 100.0) as u8;
-        // Optimistic UI skip only after queue success drain; clear on failure.
-        self.last_applied_duty.remove(id);
-        self.writes.enqueue(id, percent);
-        self.hold_echo(id);
-    }
-
-    fn hold_echo(&mut self, id: &str) {
-        self.echo_hold_until
-            .insert(id.to_string(), Instant::now() + Duration::from_millis(2000));
+        self.send(Command::SetDuty(id.to_string(), percent));
     }
 }
 

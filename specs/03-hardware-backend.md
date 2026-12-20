@@ -39,13 +39,15 @@ Full user-facing matrix: **[docs/SUPPORTED_HARDWARE.md](../docs/SUPPORTED_HARDWA
 
 Fan curves use **CPU-like** Super I/O temps only (`CPU`, `PECI` / `PECI_0`, `CPUTIN`, package-style names). Runtime resolves stale `…temp.CPU` bindings on banked chips to a live CPU-like reading. **Not** used for regulation: SYSTIN / VRM / AUX / GPU (display-only in the UI graph).
 
-If a control's curve finds no CPU-like reading, it keeps its last duty for up to `FAILSAFE_AFTER_MISSING_STEPS` (3) control steps, then runs at `FAILSAFE_DUTY` (100 %) until a reading returns (`fancontrol-core` `control_loop.rs`). One transient read error does not cause a fan burst, and a lost sensor never leaves a fan idling.
+If a control's curve finds no CPU-like reading, it keeps its last duty for up to `FAILSAFE_AFTER_MISSING_STEPS` (3) hardware samples, then runs at `FAILSAFE_DUTY` (100 %) until a reading returns (`fancontrol-core` `control_loop.rs`). One transient read error does not cause a fan burst, and a lost sensor never leaves a fan idling.
 
 ### Hand-back to firmware
 
 Before the first manual write to a control, the backend saves the firmware state of that header (banked NCT: mode + PWM command bytes; NCT668x: PWM command; ITE IT87xx: main-control bit + PWM ctrl/ext bytes + Gigabyte secondary-EC enable bit via `IsaBridgeEC`). `Provider::restore_auto` / `ProviderRegistry::restore_all` write it back (NCT668x always clears the manual bit, since an earlier run killed without restoring may have left it set), returning every touched header to BIOS SmartFan, and the registry then refuses further writes. Triggers:
 
-- UI: normal exit (tray **Exit**, `on_exit`), before the UAC relaunch exits the non-elevated process, and on a panic in the UI / poll / write threads.
+- UI: normal exit (tray **Exit**, `on_exit`), before the UAC relaunch exits the non-elevated process, and on a panic in the UI or hardware thread. Exit waits at most 25 s for it.
+- UI, one fan only: its curve is set to **None (BIOS)**, or a profile switch leaves it without a curve (`Provider::release`). A failed hand-back is shown and retried every 5 s. With no curve, moving the slider takes the fan again until **None (BIOS)** is picked. A fan never written in this session is left alone. Turning curve control off keeps the last duties.
+- Gigabyte secondary chip: the EC pause is chip-wide, so a header that was not in automatic mode can only be handed back once no other header of that chip is held (not validated on hardware).
 - CLI `run --apply` and `test-duty`: end of command, error return, and Ctrl+C / console close.
 
 A hard kill (Task Manager, power loss) cannot restore; the BIOS resets fan control at next boot.

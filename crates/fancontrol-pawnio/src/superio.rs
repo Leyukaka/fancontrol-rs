@@ -4,7 +4,7 @@
 //! Sensor register maps for the common NCT679x family (not NCT668x EC).
 
 use crate::bus_mutex::ISA;
-use crate::device::{HwmSample, percent_to_pwm, pwm_to_percent};
+use crate::device::{HwmSample, first_error, percent_to_pwm, pwm_to_percent};
 use crate::lpcio::LpcIo;
 use std::sync::Mutex;
 use std::thread;
@@ -346,7 +346,7 @@ pub struct NctBankedDevice {
     lpc: LpcIo,
     hwm: u16,
     /// Firmware (mode, pwm command) bytes saved before our first write per control,
-    /// written back by [`Self::restore_auto`].
+    /// written back by [`Self::restore_slot`].
     initial: Mutex<Vec<Option<(u8, u8)>>>,
     fan_count: usize,
     control_count: usize,
@@ -520,25 +520,29 @@ impl NctBankedDevice {
         Ok(())
     }
 
-    /// Write back the firmware mode / command bytes saved before our first write,
-    /// returning every touched control to BIOS SmartFan. **Writes hardware.**
+    /// Hand one control back to BIOS SmartFan. **Writes hardware.**
+    pub fn release(&self, index: usize) -> Result<(), String> {
+        let _g = ISA.acquire_for_write(Duration::from_millis(1000))?;
+        self.restore_slot(index)
+    }
+
+    /// Hand every touched control back to BIOS SmartFan. **Writes hardware.**
     pub fn restore_auto(&self) -> Result<(), String> {
         let _g = ISA.acquire(Duration::from_millis(1000));
+        first_error((0..self.control_count).map(|i| self.restore_slot(i)))
+    }
+
+    /// Write back the firmware mode / command bytes saved before our first write.
+    fn restore_slot(&self, index: usize) -> Result<(), String> {
         let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
-        let mut first_err = None;
-        for (index, saved) in initial.iter_mut().enumerate() {
-            let Some((mode, cmd)) = *saved else { continue };
-            let res = self
-                .write_byte(BANKED_CMD_REGS[index], cmd)
-                .and_then(|()| self.write_byte(BANKED_MODE_REGS[index], mode));
-            match res {
-                Ok(()) => *saved = None,
-                Err(e) => {
-                    first_err.get_or_insert(format!("ctrl{index}: {e}"));
-                }
-            }
-        }
-        first_err.map_or(Ok(()), Err)
+        let Some((mode, cmd)) = initial.get(index).copied().flatten() else {
+            return Ok(());
+        };
+        self.write_byte(BANKED_CMD_REGS[index], cmd)
+            .and_then(|()| self.write_byte(BANKED_MODE_REGS[index], mode))
+            .map_err(|e| format!("ctrl{index}: {e}"))?;
+        initial[index] = None;
+        Ok(())
     }
 
     /// Named temperature sources (common NCT679x).

@@ -202,6 +202,15 @@ impl Provider for MockProvider {
             .collect()
     }
 
+    /// The simulated BIOS runs each fan at its initial duty.
+    fn release(&self, id: &ControlId) -> Result<(), ProviderError> {
+        let bios_duty = CONTROLS
+            .iter()
+            .find(|c| c.0 == id.as_str())
+            .map_or(0, |c| c.3);
+        self.set_duty(id, bios_duty)
+    }
+
     fn set_duty(&self, id: &ControlId, percent: u8) -> Result<(), ProviderError> {
         let Some(&(control, _, rpm, _, base, per_duty)) =
             CONTROLS.iter().find(|c| c.0 == id.as_str())
