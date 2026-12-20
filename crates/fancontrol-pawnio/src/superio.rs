@@ -4,9 +4,8 @@
 //! Sensor register maps for the common NCT679x family (not NCT668x EC).
 
 use crate::bus_mutex::ISA;
-use crate::device::{percent_to_pwm, pwm_to_percent};
+use crate::device::{HwmSample, percent_to_pwm, pwm_to_percent};
 use crate::lpcio::LpcIo;
-use crate::nct668::HwmSample;
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -426,20 +425,7 @@ impl NctBankedDevice {
     }
 
     /// Read a temperature °C from a primary register (optional half-bit).
-    pub fn read_temp_c(
-        &self,
-        reg: u16,
-        half_reg: Option<(u16, u8)>,
-    ) -> Result<Option<f64>, String> {
-        let _g = ISA.acquire(Duration::from_millis(50));
-        self.read_temp_c_unlocked(reg, half_reg)
-    }
-
-    fn read_temp_c_unlocked(
-        &self,
-        reg: u16,
-        half_reg: Option<(u16, u8)>,
-    ) -> Result<Option<f64>, String> {
+    fn read_temp_c(&self, reg: u16, half_reg: Option<(u16, u8)>) -> Result<Option<f64>, String> {
         let raw = self.read_byte(reg)? as i8;
         let mut value = (raw as i16) << 1;
         if let Some((hr, bit)) = half_reg {
@@ -456,12 +442,7 @@ impl NctBankedDevice {
     }
 
     /// 13-bit fan count → RPM (LHM formula).
-    pub fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
-        let _g = ISA.acquire(Duration::from_millis(50));
-        self.read_fan_rpm_unlocked(index)
-    }
-
-    fn read_fan_rpm_unlocked(&self, index: usize) -> Result<Option<f64>, String> {
+    fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
         if index >= self.fan_count {
             return Ok(None);
         }
@@ -484,12 +465,7 @@ impl NctBankedDevice {
     }
 
     /// Current PWM output as percent 0..=100.
-    pub fn read_duty_percent(&self, index: usize) -> Result<u8, String> {
-        let _g = ISA.acquire(Duration::from_millis(50));
-        self.read_duty_percent_unlocked(index)
-    }
-
-    fn read_duty_percent_unlocked(&self, index: usize) -> Result<u8, String> {
+    fn read_duty_percent(&self, index: usize) -> Result<u8, String> {
         if index >= self.control_count {
             return Err("control index out of range".into());
         }
@@ -505,14 +481,19 @@ impl NctBankedDevice {
         let _g = ISA.acquire(Duration::from_millis(200));
         let mut s = HwmSample::default();
         for ts in self.temp_sources() {
-            let v = self.read_temp_c_unlocked(ts.reg, ts.half)?;
-            s.temps.push((ts.name.to_string(), v));
+            if let Some(t) = self.read_temp_c(ts.reg, ts.half)? {
+                s.temps.push((ts.name, t));
+            }
         }
         for i in 0..self.fan_count {
-            s.fans.push((i, self.read_fan_rpm_unlocked(i)?));
+            if let Some(rpm) = self.read_fan_rpm(i)? {
+                s.fans.push((i, rpm));
+            }
         }
         for i in 0..self.control_count {
-            s.duties.push((i, self.read_duty_percent_unlocked(i).ok()));
+            if let Ok(duty) = self.read_duty_percent(i) {
+                s.duties.push((i, duty));
+            }
         }
         Ok(s)
     }

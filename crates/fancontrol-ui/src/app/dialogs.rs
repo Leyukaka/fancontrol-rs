@@ -30,7 +30,7 @@ impl FanApp {
                         // Session-only: do not persist read-only; re-prompt next launch.
                         // Curve control is left alone: it is a saved setting, and every
                         // curve apply already refuses to write in a read-only session.
-                        self.options.allow_hw_write = false;
+                        self.allow_hw_write = false;
                         self.show_writes_consent = false;
                     }
                 });

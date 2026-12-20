@@ -6,8 +6,7 @@
 //! Hot Spot is **not** exposed by `nvidia-smi` / public NVML; LibreHardwareMonitor
 //! gets it via reverse-engineered NvAPI. We intentionally do not fake it here.
 
-use crate::traits::{PluginError, Result, SensorProvider};
-use fancontrol_core::{SensorDescriptor, SensorId, SensorKind};
+use fancontrol_core::{Provider, Sample, SensorDescriptor, SensorId, SensorKind};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +37,7 @@ struct Cached {
 }
 
 pub struct HostSensorProvider {
-    /// When false, `sensors()`/`read()` are empty and the background loop idles.
+    /// When false, `sensors()`/`sample()` are empty and the background loop idles.
     enabled: Arc<AtomicBool>,
     cache: Arc<Mutex<Option<Cached>>>,
     started: Mutex<bool>,
@@ -171,15 +170,12 @@ impl HostSensorProvider {
     }
 }
 
-impl SensorProvider for HostSensorProvider {
+impl Provider for HostSensorProvider {
     fn name(&self) -> &str {
         "host"
     }
 
     fn sensors(&self) -> Vec<SensorDescriptor> {
-        if !self.is_enabled() {
-            return Vec::new();
-        }
         self.snapshot()
             .iter()
             .map(|r| SensorDescriptor {
@@ -192,15 +188,15 @@ impl SensorProvider for HostSensorProvider {
             .collect()
     }
 
-    fn read(&self, id: &SensorId) -> Result<f64> {
-        if !self.is_enabled() {
-            return Err(PluginError::SensorNotFound(id.to_string()));
+    fn sample(&self) -> Sample {
+        Sample {
+            sensors: self
+                .snapshot()
+                .iter()
+                .map(|r| (r.id.clone(), r.value))
+                .collect(),
+            ..Sample::default()
         }
-        self.snapshot()
-            .iter()
-            .find(|r| r.id == id.as_str())
-            .map(|r| r.value)
-            .ok_or_else(|| PluginError::SensorNotFound(id.to_string()))
     }
 }
 

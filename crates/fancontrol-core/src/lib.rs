@@ -10,6 +10,7 @@ pub mod curve;
 pub mod error;
 pub mod models;
 pub mod profile;
+pub mod provider;
 pub mod temp_source;
 
 pub use channel_map::ChannelMap;
@@ -25,6 +26,7 @@ pub use models::{
     SensorDescriptor, SensorId, SensorKind,
 };
 pub use profile::{list_profiles, load_profile, save_profile};
+pub use provider::{Provider, ProviderError, ProviderRegistry, Sample};
 pub use temp_source::{
     cpu_temp_seed_priority, is_cpu_temp_candidate, pick_cpu_temp_id, resolve_curve_temp_sensor,
     temp_sensor_short_name,

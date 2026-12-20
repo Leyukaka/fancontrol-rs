@@ -8,7 +8,7 @@
 //! command → done), writes look like they "snap back" to a BIOS curve (e.g. 60%).
 
 use crate::bus_mutex::ISA;
-use crate::device::{percent_to_pwm, pwm_to_percent};
+use crate::device::{ControlSlot, HwmSample, percent_to_pwm, pwm_to_percent};
 use crate::lpcio::LpcIo;
 use crate::superio::{DetectedChip, SuperIoChip, TempSource};
 use std::sync::Mutex;
@@ -260,10 +260,13 @@ impl Nct668Device {
         self.fan_rpm_regs.len()
     }
 
-    /// (control slot, paired fan index).
-    pub fn control_slots(&self) -> Vec<(usize, usize)> {
+    pub fn controls(&self) -> Vec<ControlSlot> {
         self.live_channels()
-            .map(|(slot, ch)| (slot, ch.rpm_idx))
+            .map(|(slot, ch)| ControlSlot {
+                slot,
+                fan: ch.rpm_idx,
+                writable: ch.write.is_some(),
+            })
             .collect()
     }
 
@@ -339,28 +342,26 @@ impl Nct668Device {
         let _g = ISA.acquire(Duration::from_millis(200));
         let mut sample = HwmSample::default();
 
-        for ts in TEMP_REGS {
-            let value = self.read_byte(ts.1)? as i8;
-            let half = (self.read_byte(ts.1.wrapping_add(1))? >> 7) & 1;
+        for &(name, reg) in TEMP_REGS {
+            let value = self.read_byte(reg)? as i8;
+            let half = (self.read_byte(reg.wrapping_add(1))? >> 7) & 1;
             let t = f64::from(value) + 0.5 * f64::from(half);
-            let v = if !(-55.0..=125.0).contains(&t) || t == 0.0 {
-                None
-            } else {
-                Some(t)
-            };
-            sample.temps.push((ts.0.to_string(), v));
+            if (-55.0..=125.0).contains(&t) && t != 0.0 {
+                sample.temps.push((name, t));
+            }
         }
 
         for (i, &reg) in self.fan_rpm_regs.iter().enumerate() {
             let high = self.read_byte(reg)?;
             let low = self.read_byte(reg + 1)?;
-            let rpm = decode_fan_rpm(reg, high, low);
-            sample.fans.push((i, rpm));
+            if let Some(rpm) = decode_fan_rpm(reg, high, low) {
+                sample.fans.push((i, rpm));
+            }
         }
 
         for (slot, ch) in self.live_channels() {
             let duty = pwm_to_percent(self.read_byte(ch.out)?);
-            sample.duties.push((slot, Some(duty)));
+            sample.duties.push((slot, duty));
         }
 
         Ok(sample)
@@ -369,35 +370,6 @@ impl Nct668Device {
     fn update_byte(&self, address: u16, and_mask: u8, or_mask: u8) -> Result<(), String> {
         let v = self.read_byte(address)?;
         self.write_byte(address, (v & and_mask) | or_mask)
-    }
-
-    pub fn read_temp_c(&self, reg: u16) -> Result<Option<f64>, String> {
-        let _g = ISA.acquire(Duration::from_millis(50));
-        let value = self.read_byte(reg)? as i8;
-        let half = (self.read_byte(reg.wrapping_add(1))? >> 7) & 1;
-        let t = f64::from(value) + 0.5 * f64::from(half);
-        if !(-55.0..=125.0).contains(&t) || t == 0.0 {
-            Ok(None)
-        } else {
-            Ok(Some(t))
-        }
-    }
-
-    pub fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
-        if index >= self.fan_rpm_regs.len() {
-            return Ok(None);
-        }
-        let _g = ISA.acquire(Duration::from_millis(50));
-        let reg = self.fan_rpm_regs[index];
-        let high = self.read_byte(reg)?;
-        let low = self.read_byte(reg + 1)?;
-        Ok(decode_fan_rpm(reg, high, low))
-    }
-
-    pub fn read_duty_percent(&self, control_slot: usize) -> Result<u8, String> {
-        let ch = self.channel(control_slot)?;
-        let _g = ISA.acquire(Duration::from_millis(50));
-        Ok(pwm_to_percent(self.read_byte(ch.out)?))
     }
 
     pub fn set_duty_percent(&self, control_slot: usize, percent: u8) -> Result<(), String> {
@@ -588,14 +560,6 @@ impl Nct668Device {
         let engine = self.read_byte(REG_FAN_ENGINE_STS)?;
         Ok(engine & FAN_CFG_INVALID == 0)
     }
-}
-
-/// One complete HWM poll (temps by name, fans by index, duties by control slot).
-#[derive(Debug, Clone, Default)]
-pub struct HwmSample {
-    pub temps: Vec<(String, Option<f64>)>,
-    pub fans: Vec<(usize, Option<f64>)>,
-    pub duties: Vec<(usize, Option<u8>)>,
 }
 
 fn decode_fan_rpm(reg: u16, high: u8, low: u8) -> Option<f64> {

@@ -1,8 +1,9 @@
 //! Background hardware polling → UI snapshot.
 
-use fancontrol_core::{ChannelMap, SensorKind, cpu_temp_seed_priority};
-use fancontrol_pawnio::PawnioProvider;
-use fancontrol_plugins::ProviderRegistry;
+use fancontrol_core::{
+    ChannelMap, ControlDescriptor, ProviderRegistry, Sample, SensorDescriptor, SensorKind,
+    cpu_temp_seed_priority,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -89,7 +90,6 @@ pub type SharedMap = Arc<Mutex<ChannelMap>>;
 
 pub fn spawn_poller(
     reg: Arc<ProviderRegistry>,
-    pawnio: Option<Arc<PawnioProvider>>,
     map: SharedMap,
     interval: Duration,
 ) -> SharedSnapshot {
@@ -103,11 +103,14 @@ pub fn spawn_poller(
             // Re-list each tick so host provider enable/disable is live.
             loop {
                 let start = Instant::now();
-                let sensors = reg.all_sensors();
-                let controls = reg.all_controls();
                 let map_snap = map.lock().map(|g| g.clone()).unwrap_or_default();
-                let snap =
-                    take_snapshot(&reg, pawnio.as_ref(), &sensors, &controls, &map_snap, tick);
+                let snap = build_snapshot(
+                    &reg.sensors(),
+                    &reg.controls(),
+                    &reg.sample(),
+                    &map_snap,
+                    tick,
+                );
                 if let Ok(mut g) = shared.lock() {
                     *g = snap;
                 }
@@ -122,242 +125,107 @@ pub fn spawn_poller(
     out
 }
 
-fn take_snapshot(
-    reg: &ProviderRegistry,
-    pawnio: Option<&Arc<PawnioProvider>>,
-    sensors: &[fancontrol_core::SensorDescriptor],
-    controls: &[fancontrol_core::ControlDescriptor],
+fn build_snapshot(
+    sensors: &[SensorDescriptor],
+    controls: &[ControlDescriptor],
+    sample: &Sample,
     map: &ChannelMap,
     tick: u64,
 ) -> Snapshot {
-    let mut temps = Vec::new();
-    let mut fans = Vec::new();
-    let mut ctrl_snaps = Vec::new();
-    let mut error = None;
-    let mut cpu_temp = None;
-    let mut cpu_temp_id = None;
+    let mut snap = Snapshot {
+        error: sample.errors.first().cloned(),
+        tick,
+        ..Snapshot::default()
+    };
     let mut cpu_prio = u8::MAX;
-    let mut gpu_temp_id = None;
-    let mut cpu_power_id = None;
-    // id → value for host GPU metrics (also mock.gpu* for UI demos).
-    let mut host_gpu_vals: HashMap<String, f64> = HashMap::new();
-    let mut host_gpu_names: HashMap<u32, String> = HashMap::new();
-    let mut plottable: Vec<PlottableSensor> = Vec::new();
-
-    // Fast path: one HWM bus transaction for all pawnio channels.
-    // Fan/duty maps keyed by (device_index, slot) so multi-chip boards don't clobber.
-    let mut pawnio_temp: HashMap<String, f64> = HashMap::new();
-    let mut pawnio_fan: HashMap<(usize, usize), f64> = HashMap::new();
-    let mut pawnio_duty: HashMap<(usize, usize), u8> = HashMap::new();
-
-    if let Some(p) = pawnio {
-        for (di, sample) in p.sample_all_devices() {
-            for (name, v) in sample.temps {
-                if let Some(t) = v {
-                    let id = format!("pawnio.{di}.temp.{name}");
-                    pawnio_temp.insert(id, t);
-                }
-            }
-            for (fi, v) in sample.fans {
-                if let Some(rpm) = v {
-                    pawnio_fan.insert((di, fi), rpm);
-                }
-            }
-            for (slot, v) in sample.duties {
-                if let Some(d) = v {
-                    pawnio_duty.insert((di, slot), d);
-                }
-            }
-        }
-    }
+    let mut gpu_names: HashMap<u32, String> = HashMap::new();
 
     for s in sensors {
         let id = s.id.as_str();
-        // Prefer batch values for pawnio
-        if let Some(rest) = id.strip_prefix("pawnio.")
-            && let Some((di_s, tail)) = rest.split_once('.')
-            && di_s.parse::<usize>().is_ok()
-        {
-            if let Some(name) = tail.strip_prefix("temp.") {
-                let key = format!("pawnio.{di_s}.temp.{name}");
-                if let Some(&t) = pawnio_temp.get(&key) {
-                    let label = map.sensor_name(id, &s.name).to_string();
+        let Some(&value) = sample.sensors.get(id) else {
+            continue;
+        };
+        let label = map.sensor_name(id, &s.name).to_string();
+        let is_gpu = id.starts_with("host.gpu") || id.starts_with("mock.gpu");
+        let sio_temp = id
+            .strip_prefix("pawnio.")
+            .and_then(|rest| rest.split_once(".temp."));
+        match s.kind {
+            SensorKind::Temperature
+                if value != 0.0 || sio_temp.is_some() || id.starts_with("host.gpu") =>
+            {
+                if let Some((_, name)) = sio_temp {
                     // Prefer CPU / PECI_0 / CPUTIN over "first temp" (banked NCT).
-                    let prio =
-                        cpu_temp_seed_priority(name).min(cpu_temp_seed_priority(label.as_str()));
+                    let prio = cpu_temp_seed_priority(name).min(cpu_temp_seed_priority(&label));
                     if prio < cpu_prio {
                         cpu_prio = prio;
-                        cpu_temp = Some(t);
-                        cpu_temp_id = Some(id.to_string());
+                        snap.cpu_temp = Some(value);
+                        snap.cpu_temp_id = Some(id.to_string());
                     }
-                    temps.push((id.to_string(), label.clone(), t));
-                    plottable.push(PlottableSensor {
-                        id: id.to_string(),
-                        label,
-                        value: t,
-                        kind: SensorKind::Temperature,
-                        unit: Some("°C".into()),
-                    });
+                }
+                // `host.gpu{N}` is the short alias of `host.gpu{N}.temp.core`.
+                let gpu_index = id
+                    .strip_prefix("host.gpu")
+                    .and_then(|rest| rest.parse::<u32>().ok());
+                if let Some(index) = gpu_index {
+                    gpu_names.insert(index, label.clone());
+                }
+                if snap.gpu_temp_id.is_none() && (gpu_index.is_some() || id == "mock.gpu_temp") {
+                    snap.gpu_temp_id = Some(id.to_string());
+                }
+                // Skip `.temp.core` duplicate of the short alias in Temps/graph picker.
+                if id.ends_with(".temp.core") {
                     continue;
                 }
+                snap.temps.push((id.to_string(), label.clone(), value));
             }
-            if let Some(idx) = tail.strip_prefix("fan")
-                && let (Ok(di), Ok(fi)) = (di_s.parse::<usize>(), idx.parse::<usize>())
-            {
-                if let Some(&rpm) = pawnio_fan.get(&(di, fi)) {
-                    let label = map.sensor_name(id, &s.name).to_string();
-                    fans.push((id.to_string(), label, rpm));
-                    continue;
+            SensorKind::FanRpm => {
+                if value >= 0.0 {
+                    snap.fans.push((id.to_string(), label, value));
                 }
-                // absent fan - skip without error
                 continue;
             }
+            SensorKind::Power | SensorKind::Load | SensorKind::Voltage | SensorKind::Other
+                if value.is_finite() && (is_gpu || s.kind == SensorKind::Power) => {}
+            _ => continue,
         }
-
-        // Host / mock / fallback
-        match reg.read_sensor(&s.id) {
-            Ok(v) => {
-                if id.starts_with("host.gpu") || id.starts_with("mock.gpu") {
-                    host_gpu_vals.insert(id.to_string(), v);
-                }
-                match s.kind {
-                    SensorKind::Temperature if v != 0.0 || id.starts_with("host.gpu") => {
-                        let label = map.sensor_name(id, &s.name).to_string();
-                        // Prefer the short alias `host.gpu{N}` for graph seed.
-                        let is_alias = id.strip_prefix("host.gpu").is_some_and(|rest| {
-                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
-                        }) || id == "mock.gpu_temp";
-                        if gpu_temp_id.is_none() && is_alias {
-                            gpu_temp_id = Some(id.to_string());
-                            if let Some(rest) = id.strip_prefix("host.gpu")
-                                && let Ok(idx) = rest.parse::<u32>()
-                            {
-                                host_gpu_names.insert(idx, label.clone());
-                            }
-                        }
-                        // Skip `.temp.core` duplicate of the short alias in Temps/graph picker.
-                        if !id.ends_with(".temp.core") {
-                            temps.push((id.to_string(), label.clone(), v));
-                            plottable.push(PlottableSensor {
-                                id: id.to_string(),
-                                label,
-                                value: v,
-                                kind: SensorKind::Temperature,
-                                unit: s.unit.clone().or_else(|| Some("°C".into())),
-                            });
-                        }
-                    }
-                    SensorKind::FanRpm if v >= 0.0 && !v.is_nan() => {
-                        let label = map.sensor_name(id, &s.name).to_string();
-                        fans.push((id.to_string(), label, v));
-                    }
-                    // Power / Load / Other: plottable for graph + GPU panel assembly.
-                    SensorKind::Power
-                    | SensorKind::Load
-                    | SensorKind::Voltage
-                    | SensorKind::Other
-                        if v.is_finite()
-                            && (id.starts_with("host.gpu")
-                                || id.starts_with("mock.gpu")
-                                || s.kind == SensorKind::Power) =>
-                    {
-                        if cpu_power_id.is_none()
-                            && (id == "host.cpu.power.package" || id == "mock.cpu_power")
-                        {
-                            cpu_power_id = Some(id.to_string());
-                        }
-                        let label = map.sensor_name(id, &s.name).to_string();
-                        plottable.push(PlottableSensor {
-                            id: id.to_string(),
-                            label,
-                            value: v,
-                            kind: s.kind,
-                            unit: s.unit.clone(),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let benign = msg.contains("fan not present")
-                    || msg.contains("temp out of range")
-                    || msg.contains("missing")
-                    || msg.contains("not present")
-                    || msg.contains("Sensor not found");
-                if !benign && error.is_none() {
-                    error = Some(msg);
-                }
-            }
-        }
+        snap.plottable.push(PlottableSensor {
+            id: id.to_string(),
+            label,
+            value,
+            kind: s.kind,
+            unit: s.unit.clone(),
+        });
     }
-
-    let gpus = assemble_gpu_snaps(&host_gpu_vals, &host_gpu_names);
-
-    let rpm_by_id: HashMap<String, f64> =
-        fans.iter().map(|(id, _, rpm)| (id.clone(), *rpm)).collect();
 
     for c in controls {
         let id = c.id.as_str();
-        let duty = if let Some(rest) = id.strip_prefix("pawnio.") {
-            rest.split_once('.')
-                .and_then(|(di_s, tail)| {
-                    let di = di_s.parse::<usize>().ok()?;
-                    let slot = tail.strip_prefix("ctrl")?.parse::<usize>().ok()?;
-                    pawnio_duty.get(&(di, slot)).copied()
-                })
-                .or_else(|| reg.get_duty(&c.id).ok())
-        } else {
-            reg.get_duty(&c.id).ok()
-        };
-
-        let rpm = c
-            .rpm_sensor
-            .as_ref()
-            .and_then(|sid| rpm_by_id.get(sid.as_str()).copied());
-
-        let label = map.control_name(id, &c.name).to_string();
-        ctrl_snaps.push(ControlSnap {
+        snap.controls.push(ControlSnap {
             id: id.to_string(),
-            label,
-            duty,
-            rpm,
+            label: map.control_name(id, &c.name).to_string(),
+            duty: sample.duties.get(id).copied(),
+            rpm: c
+                .rpm_sensor
+                .as_ref()
+                .and_then(|rpm| sample.sensors.get(rpm.as_str()).copied()),
             writable: c.writable,
         });
     }
 
-    fans.sort_by(|a, b| a.0.cmp(&b.0));
-    ctrl_snaps.sort_by(|a, b| a.id.cmp(&b.id));
-    temps.sort_by(|a, b| a.1.cmp(&b.1));
-    plottable.sort_by(|a, b| a.label.cmp(&b.label));
+    snap.fans.sort_by(|a, b| a.0.cmp(&b.0));
+    snap.controls.sort_by(|a, b| a.id.cmp(&b.id));
+    snap.temps.sort_by(|a, b| a.1.cmp(&b.1));
+    snap.plottable.sort_by(|a, b| a.label.cmp(&b.label));
 
-    let cpu_power_w = cpu_power_id
-        .as_ref()
-        .and_then(|id| plottable.iter().find(|p| p.id == *id).map(|p| p.value));
-    let cpu_power_limit_w = plottable
-        .iter()
-        .find(|p| p.id == "host.cpu.power.limit" || p.id == "mock.cpu_power_limit")
-        .map(|p| p.value);
-    let cpu = CpuSnap {
-        temp_c: cpu_temp,
-        power_w: cpu_power_w,
-        power_limit_w: cpu_power_limit_w,
+    let first = |ids: [&str; 2]| ids.iter().find_map(|id| sample.sensors.get(*id).copied());
+    snap.cpu = CpuSnap {
+        temp_c: snap.cpu_temp,
+        power_w: first(["host.cpu.power.package", "mock.cpu_power"]),
+        power_limit_w: first(["host.cpu.power.limit", "mock.cpu_power_limit"]),
         load_pct: None,
     };
-
-    Snapshot {
-        temps,
-        fans,
-        controls: ctrl_snaps,
-        gpus,
-        plottable,
-        cpu_temp,
-        cpu_temp_id,
-        gpu_temp_id,
-        cpu,
-        error,
-        tick,
-    }
+    snap.gpus = assemble_gpu_snaps(&sample.sensors, &gpu_names);
+    snap
 }
 
 /// Build [`GpuSnap`] entries from flat host/mock sensor values.
@@ -426,4 +294,58 @@ fn assemble_gpu_snaps(vals: &HashMap<String, f64>, names: &HashMap<u32, String>)
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fancontrol_core::{ControlId, SensorId};
+
+    fn temp(id: &str) -> SensorDescriptor {
+        SensorDescriptor {
+            id: SensorId::new(id),
+            name: id.into(),
+            kind: SensorKind::Temperature,
+            provider: "test".into(),
+            unit: Some("°C".into()),
+        }
+    }
+
+    #[test]
+    fn channels_without_a_reading_are_left_out_without_error() {
+        let sensors = [
+            temp("pawnio.0.temp.CPU"),
+            temp("pawnio.0.temp.MOS"),
+            temp("host.gpu0"),
+            temp("host.gpu0.temp.core"),
+        ];
+        let controls = [ControlDescriptor {
+            id: ControlId::new("pawnio.0.ctrl0"),
+            name: "CPU".into(),
+            provider: "test".into(),
+            writable: true,
+            rpm_sensor: Some(SensorId::new("pawnio.0.fan0")),
+        }];
+        let sample = Sample {
+            sensors: [
+                ("pawnio.0.temp.CPU", 55.0),
+                ("pawnio.0.fan0", 900.0),
+                ("host.gpu0", 40.0),
+                ("host.gpu0.temp.core", 40.0),
+            ]
+            .map(|(id, v)| (id.to_string(), v))
+            .into(),
+            ..Sample::default()
+        };
+        let snap = build_snapshot(&sensors, &controls, &sample, &ChannelMap::default(), 1);
+
+        let ids: Vec<&str> = snap.temps.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(ids, ["host.gpu0", "pawnio.0.temp.CPU"]);
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.cpu_temp_id.as_deref(), Some("pawnio.0.temp.CPU"));
+        assert_eq!(snap.gpu_temp_id.as_deref(), Some("host.gpu0"));
+        assert_eq!(snap.gpus.len(), 1);
+        assert_eq!(snap.controls[0].duty, None);
+        assert_eq!(snap.controls[0].rpm, Some(900.0));
+    }
 }

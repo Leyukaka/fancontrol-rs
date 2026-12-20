@@ -5,10 +5,9 @@
 //! LibreHardwareMonitor `IT87XX.cs` (MPL-2.0).
 
 use crate::bus_mutex::ISA;
-use crate::device::{percent_to_pwm, pwm_to_percent};
+use crate::device::{HwmSample, percent_to_pwm, pwm_to_percent};
 use crate::gigabyte_ec::GigabyteEc;
 use crate::lpcio::LpcIo;
-use crate::nct668::HwmSample;
 use crate::superio::{DetectedChip, SuperIoChip, TempSource};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -190,10 +189,10 @@ impl It87Device {
         {
             let _g = ISA.acquire(Duration::from_millis(200));
             if dev.profile.requires_bank_select {
-                let _ = dev.select_bank_unlocked(0);
+                let _ = dev.select_bank(0);
             }
             let vendor_id = dev
-                .read_byte_unlocked(VENDOR_ID_REGISTER)?
+                .read_byte(VENDOR_ID_REGISTER)?
                 .ok_or_else(|| "ITE vendor ID register validation failed".to_string())?;
             if !ITE_VENDOR_IDS.contains(&vendor_id) {
                 return Err(format!(
@@ -202,7 +201,7 @@ impl It87Device {
             }
 
             let config = dev
-                .read_byte_unlocked(CONFIGURATION_REGISTER)?
+                .read_byte(CONFIGURATION_REGISTER)?
                 .ok_or_else(|| "ITE configuration register validation failed".to_string())?;
             if !dev.profile.skip_config_bit_check && (config & 0x10) == 0 {
                 return Err(format!(
@@ -212,7 +211,7 @@ impl It87Device {
 
             if dev.has_16bit_fan_counter {
                 let modes = dev
-                    .read_byte_unlocked(FAN_TACHOMETER_16BIT_REGISTER)?
+                    .read_byte(FAN_TACHOMETER_16BIT_REGISTER)?
                     .ok_or_else(|| "ITE 16-bit fan mode register read failed".to_string())?;
                 if dev.profile.fan_count >= 5 {
                     dev.fans_disabled[3] = (modes & (1 << 4)) == 0;
@@ -220,9 +219,7 @@ impl It87Device {
                 }
                 if dev.profile.fan_count >= 6 {
                     if chip_id == 0x8665 {
-                        if let Some(alt) =
-                            dev.read_byte_unlocked(FAN_TACHOMETER_16BIT_REGISTER_ALT)?
-                        {
+                        if let Some(alt) = dev.read_byte(FAN_TACHOMETER_16BIT_REGISTER_ALT)? {
                             dev.fans_disabled[5] = (alt & (1 << 3)) == 0;
                         }
                     } else {
@@ -271,16 +268,16 @@ impl It87Device {
             .collect()
     }
 
-    fn select_bank_unlocked(&self, bank_index: u8) -> Result<bool, String> {
-        let Some(cur) = self.read_byte_unlocked(BANK_REGISTER)? else {
+    fn select_bank(&self, bank_index: u8) -> Result<bool, String> {
+        let Some(cur) = self.read_byte(BANK_REGISTER)? else {
             return Ok(false);
         };
         let next = (cur & 0x9F) | ((bank_index & 0x03) << 5);
-        self.write_byte_unlocked(BANK_REGISTER, next)?;
+        self.write_byte(BANK_REGISTER, next)?;
         Ok(true)
     }
 
-    fn read_byte_unlocked(&self, register: u8) -> Result<Option<u8>, String> {
+    fn read_byte(&self, register: u8) -> Result<Option<u8>, String> {
         self.lpc.write_port(self.hwm + ADDR_OFF, register)?;
         if self.profile.validate_selected_register {
             let selected = self.lpc.read_port(self.hwm + ADDR_OFF)?;
@@ -291,35 +288,19 @@ impl It87Device {
         Ok(Some(self.lpc.read_port(self.hwm + DATA_OFF)?))
     }
 
-    fn write_byte_unlocked(&self, register: u8, value: u8) -> Result<(), String> {
+    fn write_byte(&self, register: u8, value: u8) -> Result<(), String> {
         self.lpc.write_port(self.hwm + ADDR_OFF, register)?;
         self.lpc.write_port(self.hwm + DATA_OFF, value)
     }
 
-    pub fn read_temp_c(&self, reg: u16) -> Result<Option<f64>, String> {
-        let _g = ISA.acquire(Duration::from_millis(50));
-        if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
-            return Ok(None);
-        }
-        self.read_temp_c_unlocked(reg as u8)
-    }
-
-    fn read_temp_c_unlocked(&self, reg: u8) -> Result<Option<f64>, String> {
-        let Some(raw) = self.read_byte_unlocked(reg)? else {
+    fn read_temp_c(&self, reg: u8) -> Result<Option<f64>, String> {
+        let Some(raw) = self.read_byte(reg)? else {
             return Ok(None);
         };
         Ok(decode_temp_c(raw))
     }
 
-    pub fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
-        let _g = ISA.acquire(Duration::from_millis(50));
-        if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
-            return Ok(None);
-        }
-        self.read_fan_rpm_unlocked(index)
-    }
-
-    fn read_fan_rpm_unlocked(&self, index: usize) -> Result<Option<f64>, String> {
+    fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
         if index >= self.profile.fan_count || self.fans_disabled[index] {
             return Ok(None);
         }
@@ -334,20 +315,20 @@ impl It87Device {
             } else {
                 FAN_TACHOMETER_EXT_REG[index]
             };
-            let Some(low) = self.read_byte_unlocked(low_reg)? else {
+            let Some(low) = self.read_byte(low_reg)? else {
                 return Ok(None);
             };
-            let Some(high) = self.read_byte_unlocked(high_reg)? else {
+            let Some(high) = self.read_byte(high_reg)? else {
                 return Ok(None);
             };
             let count = u16::from(low) | (u16::from(high) << 8);
             Ok(decode_fan_rpm_16bit(count))
         } else {
-            let Some(raw) = self.read_byte_unlocked(FAN_TACHOMETER_REG[index])? else {
+            let Some(raw) = self.read_byte(FAN_TACHOMETER_REG[index])? else {
                 return Ok(None);
             };
             let divisor: u32 = if index < 2 {
-                let Some(divs) = self.read_byte_unlocked(FAN_TACHOMETER_DIVISOR_REGISTER)? else {
+                let Some(divs) = self.read_byte(FAN_TACHOMETER_DIVISOR_REGISTER)? else {
                     return Ok(None);
                 };
                 1u32 << ((divs >> (3 * index)) & 0x07)
@@ -358,20 +339,11 @@ impl It87Device {
         }
     }
 
-    pub fn read_duty_percent(&self, index: usize) -> Result<u8, String> {
-        let _g = ISA.acquire(Duration::from_millis(50));
-        if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
-            return Err("bank select failed".into());
-        }
-        self.read_duty_percent_unlocked(index)?
-            .ok_or_else(|| "automatic (BIOS SmartGuardian) mode".into())
-    }
-
-    fn read_duty_percent_unlocked(&self, index: usize) -> Result<Option<u8>, String> {
+    fn read_duty_percent(&self, index: usize) -> Result<Option<u8>, String> {
         if index >= self.profile.control_count {
             return Err("control index out of range".into());
         }
-        let Some(ctrl) = self.read_byte_unlocked(self.profile.pwm_ctrl_regs[index])? else {
+        let Some(ctrl) = self.read_byte(self.profile.pwm_ctrl_regs[index])? else {
             return Ok(None);
         };
         if (ctrl & 0x80) != 0 {
@@ -379,7 +351,7 @@ impl It87Device {
             return Ok(None);
         }
         if self.profile.has_ext_reg {
-            let Some(ext) = self.read_byte_unlocked(FAN_PWM_CTRL_EXT_REG[index])? else {
+            let Some(ext) = self.read_byte(FAN_PWM_CTRL_EXT_REG[index])? else {
                 return Ok(None);
             };
             Ok(Some(pwm_to_percent(ext)))
@@ -391,20 +363,24 @@ impl It87Device {
     /// Batch-read all temps, fans, and duties under a single ISA bus guard.
     pub fn sample_all(&self) -> Result<HwmSample, String> {
         let _g = ISA.acquire(Duration::from_millis(200));
-        if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
+        if self.profile.requires_bank_select && !self.select_bank(0)? {
             return Err("ITE bank 0 select failed".into());
         }
         let mut s = HwmSample::default();
         for ts in self.temp_sources() {
-            let v = self.read_temp_c_unlocked(ts.reg as u8)?;
-            s.temps.push((ts.name.to_string(), v));
+            if let Some(t) = self.read_temp_c(ts.reg as u8)? {
+                s.temps.push((ts.name, t));
+            }
         }
         for i in 0..self.profile.fan_count {
-            s.fans.push((i, self.read_fan_rpm_unlocked(i)?));
+            if let Some(rpm) = self.read_fan_rpm(i)? {
+                s.fans.push((i, rpm));
+            }
         }
         for i in 0..self.profile.control_count {
-            let d = self.read_duty_percent_unlocked(i).ok().flatten();
-            s.duties.push((i, d));
+            if let Ok(Some(duty)) = self.read_duty_percent(i) {
+                s.duties.push((i, duty));
+            }
         }
         Ok(s)
     }
@@ -417,7 +393,7 @@ impl It87Device {
         let pwm = percent_to_pwm(percent);
 
         let _g = ISA.acquire_for_write(Duration::from_millis(1000))?;
-        if self.profile.requires_bank_select && !self.select_bank_unlocked(0)? {
+        if self.profile.requires_bank_select && !self.select_bank(0)? {
             return Err("ITE bank 0 select failed".into());
         }
 
@@ -425,7 +401,7 @@ impl It87Device {
         let needs_main_ctrl =
             index < 3 && initial[index].is_none_or(|saved| !saved.output_mode_enabled);
         let fan_main_ctrl = if needs_main_ctrl {
-            self.read_byte_unlocked(FAN_MAIN_CTRL_REG)?
+            self.read_byte(FAN_MAIN_CTRL_REG)?
                 .ok_or_else(|| "failed to read FAN_MAIN_CTRL_REG".to_string())?
         } else {
             0
@@ -433,10 +409,10 @@ impl It87Device {
 
         if initial[index].is_none() {
             let pwm_ctrl = self
-                .read_byte_unlocked(self.profile.pwm_ctrl_regs[index])?
+                .read_byte(self.profile.pwm_ctrl_regs[index])?
                 .ok_or_else(|| "failed to save initial FAN_PWM_CTRL_REG".to_string())?;
             let pwm_ext = if self.profile.has_ext_reg {
-                self.read_byte_unlocked(FAN_PWM_CTRL_EXT_REG[index])?
+                self.read_byte(FAN_PWM_CTRL_EXT_REG[index])?
                     .ok_or_else(|| "failed to save initial FAN_PWM_CTRL_EXT_REG".to_string())?
             } else {
                 0
@@ -467,15 +443,15 @@ impl It87Device {
             }
         }
         if index < 3 && !saved.output_mode_enabled {
-            self.write_byte_unlocked(FAN_MAIN_CTRL_REG, fan_main_ctrl | (1 << index))?;
+            self.write_byte(FAN_MAIN_CTRL_REG, fan_main_ctrl | (1 << index))?;
         }
 
         if self.profile.has_ext_reg {
             let mode_byte = software_ctrl_byte(self.chip_id, saved.pwm_ctrl);
-            self.write_byte_unlocked(self.profile.pwm_ctrl_regs[index], mode_byte)?;
-            self.write_byte_unlocked(FAN_PWM_CTRL_EXT_REG[index], pwm)?;
+            self.write_byte(self.profile.pwm_ctrl_regs[index], mode_byte)?;
+            self.write_byte(FAN_PWM_CTRL_EXT_REG[index], pwm)?;
         } else {
-            self.write_byte_unlocked(self.profile.pwm_ctrl_regs[index], pwm >> 1)?;
+            self.write_byte(self.profile.pwm_ctrl_regs[index], pwm >> 1)?;
         }
 
         Ok(())
@@ -486,7 +462,7 @@ impl It87Device {
     pub fn restore_auto(&self) -> Result<(), String> {
         let _g = ISA.acquire(Duration::from_millis(1000));
         if self.profile.requires_bank_select {
-            let _ = self.select_bank_unlocked(0);
+            let _ = self.select_bank(0);
         }
         let mut initial = self.initial.lock().unwrap_or_else(|e| e.into_inner());
         let mut first_err = None;
@@ -496,21 +472,21 @@ impl It87Device {
             any_restored = true;
             let res = (|| -> Result<(), String> {
                 let fan_main_ctrl = if index < 3 {
-                    self.read_byte_unlocked(FAN_MAIN_CTRL_REG)?
+                    self.read_byte(FAN_MAIN_CTRL_REG)?
                 } else {
                     None
                 };
-                self.write_byte_unlocked(self.profile.pwm_ctrl_regs[index], saved.pwm_ctrl)?;
+                self.write_byte(self.profile.pwm_ctrl_regs[index], saved.pwm_ctrl)?;
                 if index < 3
                     && let Some(cur) = fan_main_ctrl
                 {
                     let is_enabled = (cur & (1 << index)) != 0;
                     if is_enabled != saved.output_mode_enabled {
-                        self.write_byte_unlocked(FAN_MAIN_CTRL_REG, cur ^ (1 << index))?;
+                        self.write_byte(FAN_MAIN_CTRL_REG, cur ^ (1 << index))?;
                     }
                 }
                 if self.profile.has_ext_reg {
-                    self.write_byte_unlocked(FAN_PWM_CTRL_EXT_REG[index], saved.pwm_ext)?;
+                    self.write_byte(FAN_PWM_CTRL_EXT_REG[index], saved.pwm_ext)?;
                 }
                 Ok(())
             })();

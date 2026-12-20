@@ -1,12 +1,13 @@
 //! Plugin provider bridging Super I/O hardware into fancontrol traits.
 
-use crate::cpu_power::{CpuPower, CpuPowerSample};
+use crate::cpu_power::CpuPower;
 use crate::device::SuperIoDevice;
 use crate::dimm_temp::DimmTemp;
-use crate::nct668::HwmSample;
 use crate::superio::detect_chips;
-use fancontrol_core::{ControlDescriptor, ControlId, SensorDescriptor, SensorId, SensorKind};
-use fancontrol_plugins::{ControlProvider, PluginError, Result, SensorProvider};
+use fancontrol_core::{
+    ControlDescriptor, ControlId, Provider, ProviderError, Sample, SensorDescriptor, SensorId,
+    SensorKind,
+};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,9 +15,6 @@ use std::time::{Duration, Instant};
 const CPU_POWER_PACKAGE_ID: &str = "host.cpu.power.package";
 const CPU_POWER_LIMIT_ID: &str = "host.cpu.power.limit";
 const RAM_POWER_ID: &str = "host.ram.power";
-
-/// Reuse one MSR sample for all power ids within this window (avoids triple ΔE).
-const CPU_POWER_SAMPLE_TTL: Duration = Duration::from_millis(200);
 
 /// DIMM SMBus reads are slow (bus arbitration, per-byte transactions) and the
 /// value barely moves - cache aggressively.
@@ -27,15 +25,13 @@ type DimmTempSample = Vec<(usize, f64)>;
 
 pub struct PawnioProvider {
     devices: Vec<SuperIoDevice>,
-    detect_notes: Mutex<Vec<String>>,
-    init_error: Option<String>,
+    detect_notes: Vec<String>,
     write_enabled: bool,
     /// AMD or Intel package power (PawnIO MSR). `None` when unavailable.
     cpu_power: Option<CpuPower>,
     /// Whether limit / DRAM sensors should be advertised (Intel RAPL).
     cpu_power_has_limit: bool,
     cpu_power_has_dram: bool,
-    cpu_power_cache: Mutex<Option<(Instant, CpuPowerSample)>>,
     /// Experimental DDR5 DIMM temperature (SMBus SPD hub). `None` when no
     /// SMBus module opened or no DDR5 DIMM answered the probe.
     dimm_temp: Option<DimmTemp>,
@@ -43,11 +39,9 @@ pub struct PawnioProvider {
 }
 
 impl PawnioProvider {
-    pub fn probe() -> Self {
-        Self::probe_with_writes(false)
-    }
-
-    pub fn probe_with_writes(write_enabled: bool) -> Self {
+    /// Open every supported chip. `write_enabled = false` blocks all PWM writes.
+    /// May end up with no device (see [`Self::detection_report`]).
+    pub fn probe(write_enabled: bool) -> Self {
         let (cpu_power, cpu_power_note, has_limit, has_dram) = match CpuPower::try_open() {
             Ok((p, label)) => {
                 // Probe once so we know which optional sensors to list.
@@ -93,18 +87,19 @@ impl PawnioProvider {
             None => "host.dimm.temp: unavailable (no SMBus module opened)".into(),
         };
 
+        let mut notes = vec![
+            if write_enabled {
+                "mode=READ+WRITE (hardware writes enabled)".into()
+            } else {
+                "mode=READ-ONLY (hardware writes blocked by --read-only)".into()
+            },
+            cpu_power_note,
+            dimm_temp_note,
+        ];
+        let mut devices = Vec::new();
         match detect_chips() {
+            Ok(chips) if chips.is_empty() => notes.push("no Super I/O chip detected".into()),
             Ok(chips) => {
-                let mut notes = Vec::new();
-                let mut devices = Vec::new();
-                notes.push(if write_enabled {
-                    "mode=READ+WRITE (hardware writes enabled)".into()
-                } else {
-                    "mode=READ-ONLY (hardware writes blocked; drop --read-only / don't pass --read-only)"
-                        .into()
-                });
-                notes.push(cpu_power_note);
-                notes.push(dimm_temp_note);
                 for c in &chips {
                     notes.push(format!(
                         "slot{} @0x{:02X}: {} hwm={}",
@@ -121,68 +116,29 @@ impl PawnioProvider {
                                 dev.hwm_address(),
                                 dev.temp_sources().len(),
                                 dev.fan_count(),
-                                dev.control_slots().len()
+                                dev.controls().len()
                             ));
                             devices.push(dev);
                         }
                         Err(e) => notes.push(format!("  open skipped/failed: {e}")),
                     }
                 }
-                if chips.is_empty() {
-                    notes.push("no Super I/O chip detected".into());
-                }
-                Self {
-                    devices,
-                    detect_notes: Mutex::new(notes),
-                    init_error: None,
-                    write_enabled,
-                    cpu_power,
-                    cpu_power_has_limit: has_limit,
-                    cpu_power_has_dram: has_dram,
-                    cpu_power_cache: Mutex::new(None),
-                    dimm_temp,
-                    dimm_temp_cache: Mutex::new(None),
-                }
             }
-            Err(e) => Self {
-                devices: Vec::new(),
-                detect_notes: Mutex::new(vec![
-                    format!("detect failed: {e}"),
-                    cpu_power_note,
-                    dimm_temp_note,
-                ]),
-                init_error: Some(e),
-                write_enabled,
-                cpu_power,
-                cpu_power_has_limit: has_limit,
-                cpu_power_has_dram: has_dram,
-                cpu_power_cache: Mutex::new(None),
-                dimm_temp,
-                dimm_temp_cache: Mutex::new(None),
-            },
+            Err(e) => notes.push(format!("Super I/O detect failed: {e}")),
+        }
+        Self {
+            devices,
+            detect_notes: notes,
+            write_enabled,
+            cpu_power,
+            cpu_power_has_limit: has_limit,
+            cpu_power_has_dram: has_dram,
+            dimm_temp,
+            dimm_temp_cache: Mutex::new(None),
         }
     }
 
-    fn cpu_power_sample(&self) -> std::result::Result<CpuPowerSample, PluginError> {
-        let now = Instant::now();
-        if let Ok(g) = self.cpu_power_cache.lock()
-            && let Some((t, s)) = g.as_ref()
-            && now.duration_since(*t) < CPU_POWER_SAMPLE_TTL
-        {
-            return Ok(s.clone());
-        }
-        let backend = self
-            .cpu_power
-            .as_ref()
-            .ok_or_else(|| PluginError::SensorNotFound(CPU_POWER_PACKAGE_ID.into()))?;
-        let s = backend.sample().map_err(PluginError::Io)?;
-        if let Ok(mut g) = self.cpu_power_cache.lock() {
-            *g = Some((now, s.clone()));
-        }
-        Ok(s)
-    }
-
-    /// Cached DIMM temperature sample (slow SMBus reads, TTL'd like CPU power).
+    /// Cached DIMM temperature sample (slow SMBus reads).
     fn dimm_temp_sample(&self) -> DimmTempSample {
         let now = Instant::now();
         if let Ok(g) = self.dimm_temp_cache.lock()
@@ -201,45 +157,27 @@ impl PawnioProvider {
         s
     }
 
+    /// Resolve `pawnio.{device}.ctrl{slot}`.
+    fn control(&self, id: &ControlId) -> Option<(&SuperIoDevice, usize)> {
+        let (di, slot) = id.as_str().strip_prefix("pawnio.")?.split_once(".ctrl")?;
+        let dev = self.devices.get(di.parse::<usize>().ok()?)?;
+        Some((dev, slot.parse().ok()?))
+    }
+
     pub fn write_enabled(&self) -> bool {
         self.write_enabled
     }
 
     pub fn detection_report(&self) -> String {
-        let mut lines = Vec::new();
-        if let Some(e) = &self.init_error {
-            lines.push(format!("error: {e}"));
-        }
-        if let Ok(n) = self.detect_notes.lock() {
-            lines.extend(n.iter().cloned());
-        }
-        lines.join("\n")
+        self.detect_notes.join("\n")
     }
 
     pub fn device_count(&self) -> usize {
         self.devices.len()
     }
-
-    /// Batch-read all Super I/O channels (one bus lock per device).
-    pub fn sample_all_devices(&self) -> Vec<(usize, HwmSample)> {
-        let mut out = Vec::new();
-        for (di, dev) in self.devices.iter().enumerate() {
-            match dev.sample_all() {
-                Ok(s) => out.push((di, s)),
-                Err(e) => tracing::warn!(di, error = %e, "HWM sample_all failed"),
-            }
-        }
-        out
-    }
 }
 
-impl Default for PawnioProvider {
-    fn default() -> Self {
-        Self::probe()
-    }
-}
-
-impl SensorProvider for PawnioProvider {
+impl Provider for PawnioProvider {
     fn name(&self) -> &str {
         "pawnio"
     }
@@ -266,32 +204,27 @@ impl SensorProvider for PawnioProvider {
                 });
             }
         }
-        if self.cpu_power.is_some() {
+        let power = [
+            (
+                CPU_POWER_PACKAGE_ID,
+                "CPU Package Power",
+                self.cpu_power.is_some(),
+            ),
+            (
+                CPU_POWER_LIMIT_ID,
+                "CPU Power limit (TDP-ish)",
+                self.cpu_power_has_limit,
+            ),
+            (RAM_POWER_ID, "DRAM Power", self.cpu_power_has_dram),
+        ];
+        for (id, name, _) in power.into_iter().filter(|p| p.2) {
             out.push(SensorDescriptor {
-                id: SensorId::new(CPU_POWER_PACKAGE_ID),
-                name: "CPU Package Power".into(),
+                id: SensorId::new(id),
+                name: name.into(),
                 kind: SensorKind::Power,
                 provider: "host".into(),
                 unit: Some("W".into()),
             });
-            if self.cpu_power_has_limit {
-                out.push(SensorDescriptor {
-                    id: SensorId::new(CPU_POWER_LIMIT_ID),
-                    name: "CPU Power limit (TDP-ish)".into(),
-                    kind: SensorKind::Power,
-                    provider: "host".into(),
-                    unit: Some("W".into()),
-                });
-            }
-            if self.cpu_power_has_dram {
-                out.push(SensorDescriptor {
-                    id: SensorId::new(RAM_POWER_ID),
-                    name: "DRAM Power".into(),
-                    kind: SensorKind::Power,
-                    provider: "host".into(),
-                    unit: Some("W".into()),
-                });
-            }
         }
         if let Some(dimm_temp) = &self.dimm_temp {
             for i in 0..dimm_temp.dimm_count() {
@@ -307,146 +240,87 @@ impl SensorProvider for PawnioProvider {
         out
     }
 
-    fn read(&self, id: &SensorId) -> Result<f64> {
-        let s = id.as_str();
-        if s == CPU_POWER_PACKAGE_ID {
-            return Ok(self.cpu_power_sample()?.package_w);
+    /// One bus lock per Super I/O device, then CPU power and DIMM temperatures.
+    fn sample(&self) -> Sample {
+        let mut out = Sample::default();
+        for (di, dev) in self.devices.iter().enumerate() {
+            match dev.sample_all() {
+                Ok(s) => {
+                    for (name, t) in s.temps {
+                        out.sensors.insert(format!("pawnio.{di}.temp.{name}"), t);
+                    }
+                    for (fi, rpm) in s.fans {
+                        out.sensors.insert(format!("pawnio.{di}.fan{fi}"), rpm);
+                    }
+                    for (slot, duty) in s.duties {
+                        out.duties.insert(format!("pawnio.{di}.ctrl{slot}"), duty);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(di, error = %e, "HWM sample failed");
+                    out.errors.push(format!("Super I/O {di}: {e}"));
+                }
+            }
         }
-        if s == CPU_POWER_LIMIT_ID {
-            return self
-                .cpu_power_sample()?
-                .limit_w
-                .ok_or_else(|| PluginError::SensorNotFound(s.into()));
+        match self.cpu_power.as_ref().map(CpuPower::sample) {
+            Some(Ok(s)) => {
+                let power = [
+                    (CPU_POWER_PACKAGE_ID, Some(s.package_w)),
+                    (CPU_POWER_LIMIT_ID, s.limit_w),
+                    (RAM_POWER_ID, s.dram_w),
+                ];
+                for (id, watts) in power {
+                    out.sensors.extend(watts.map(|w| (id.to_string(), w)));
+                }
+            }
+            Some(Err(e)) => out.errors.push(format!("CPU power: {e}")),
+            None => {}
         }
-        if s == RAM_POWER_ID {
-            return self
-                .cpu_power_sample()?
-                .dram_w
-                .ok_or_else(|| PluginError::SensorNotFound(s.into()));
+        for (i, t) in self.dimm_temp_sample() {
+            out.sensors.insert(format!("host.dimm{i}.temp"), t);
         }
-        if let Some(tail) = s.strip_prefix("host.dimm")
-            && let Some(idx_str) = tail.strip_suffix(".temp")
-        {
-            let idx: usize = idx_str
-                .parse()
-                .map_err(|_| PluginError::SensorNotFound(s.into()))?;
-            return self
-                .dimm_temp_sample()
-                .into_iter()
-                .find(|(i, _)| *i == idx)
-                .map(|(_, t)| t)
-                .ok_or_else(|| PluginError::Other("DIMM temp out of range / missing".into()));
-        }
-        let rest = s
-            .strip_prefix("pawnio.")
-            .ok_or_else(|| PluginError::SensorNotFound(s.into()))?;
-        let mut parts = rest.splitn(2, '.');
-        let di: usize = parts
-            .next()
-            .and_then(|p| p.parse().ok())
-            .ok_or_else(|| PluginError::SensorNotFound(s.into()))?;
-        let tail = parts
-            .next()
-            .ok_or_else(|| PluginError::SensorNotFound(s.into()))?;
-        let dev = self
-            .devices
-            .get(di)
-            .ok_or_else(|| PluginError::SensorNotFound(s.into()))?;
-
-        if let Some(name) = tail.strip_prefix("temp.") {
-            return dev
-                .read_temp_named(name)
-                .map_err(PluginError::Io)?
-                .ok_or_else(|| PluginError::Other("temp out of range / missing".into()));
-        }
-        if let Some(idx) = tail.strip_prefix("fan") {
-            let fi: usize = idx
-                .parse()
-                .map_err(|_| PluginError::SensorNotFound(s.into()))?;
-            // Present but stopped → 0.0; disconnected header → error (filtered in UI unless --all)
-            return match dev.read_fan_rpm(fi).map_err(PluginError::Io)? {
-                Some(v) => Ok(v),
-                None => Err(PluginError::Other("fan not present".into())),
-            };
-        }
-        Err(PluginError::SensorNotFound(s.into()))
-    }
-}
-
-impl ControlProvider for PawnioProvider {
-    fn name(&self) -> &str {
-        "pawnio"
+        out
     }
 
     fn controls(&self) -> Vec<ControlDescriptor> {
         let mut out = Vec::new();
         for (di, dev) in self.devices.iter().enumerate() {
-            for (slot, rpm_idx) in dev.control_slots() {
-                let rpm_sensor = rpm_idx.map(|fi| SensorId::new(format!("pawnio.{di}.fan{fi}")));
+            for c in dev.controls() {
                 out.push(ControlDescriptor {
-                    id: ControlId::new(format!("pawnio.{di}.ctrl{slot}")),
-                    name: format!("SIO{di} Control {slot}"),
+                    id: ControlId::new(format!("pawnio.{di}.ctrl{}", c.slot)),
+                    name: format!("SIO{di} Control {}", c.slot),
                     provider: "pawnio".into(),
-                    writable: self.write_enabled,
-                    rpm_sensor,
+                    writable: self.write_enabled && c.writable,
+                    rpm_sensor: Some(SensorId::new(format!("pawnio.{di}.fan{}", c.fan))),
                 });
             }
         }
         out
     }
 
-    fn set_duty(&self, id: &ControlId, percent: u8) -> Result<()> {
+    fn set_duty(&self, id: &ControlId, percent: u8) -> Result<(), ProviderError> {
+        let (dev, slot) = self
+            .control(id)
+            .ok_or_else(|| ProviderError::ControlNotFound(id.to_string()))?;
         if !self.write_enabled {
-            return Err(PluginError::NotWritable(format!(
+            return Err(ProviderError::NotWritable(format!(
                 "{id}: hardware writes disabled (read-only mode). Re-run without --read-only when ready."
             )));
         }
-        let (di, slot) = parse_ctrl(id.as_str())?;
-        let dev = self
-            .devices
-            .get(di)
-            .ok_or_else(|| PluginError::ControlNotFound(id.to_string()))?;
-        dev.set_duty_percent(slot, percent).map_err(PluginError::Io)
+        dev.set_duty_percent(slot, percent)
+            .map_err(ProviderError::Io)
     }
 
-    fn get_duty(&self, id: &ControlId) -> Result<u8> {
-        let (di, slot) = parse_ctrl(id.as_str())?;
-        let dev = self
-            .devices
-            .get(di)
-            .ok_or_else(|| PluginError::ControlNotFound(id.to_string()))?;
-        dev.read_duty_percent(slot).map_err(PluginError::Io)
-    }
-
-    fn restore_auto(&self) -> Result<()> {
+    fn restore_auto(&self) -> Result<(), ProviderError> {
         if !self.write_enabled {
             return Ok(());
         }
         let mut first_err = None;
         for (di, dev) in self.devices.iter().enumerate() {
             if let Err(e) = dev.restore_auto() {
-                first_err.get_or_insert(PluginError::Io(format!("device {di}: {e}")));
+                first_err.get_or_insert(ProviderError::Io(format!("device {di}: {e}")));
             }
         }
         first_err.map_or(Ok(()), Err)
     }
-}
-
-fn parse_ctrl(s: &str) -> Result<(usize, usize)> {
-    let rest = s
-        .strip_prefix("pawnio.")
-        .ok_or_else(|| PluginError::ControlNotFound(s.into()))?;
-    let mut parts = rest.splitn(2, '.');
-    let di: usize = parts
-        .next()
-        .and_then(|p| p.parse().ok())
-        .ok_or_else(|| PluginError::ControlNotFound(s.into()))?;
-    let tail = parts
-        .next()
-        .ok_or_else(|| PluginError::ControlNotFound(s.into()))?;
-    let slot: usize = tail
-        .strip_prefix("ctrl")
-        .and_then(|p| p.parse().ok())
-        .ok_or_else(|| PluginError::ControlNotFound(s.into()))?;
-    Ok((di, slot))
 }

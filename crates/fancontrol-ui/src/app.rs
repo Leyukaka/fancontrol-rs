@@ -8,7 +8,6 @@ use crate::gpu_panel::show_gpu_panel;
 use crate::graph::{GraphSeries, TempHistory, ThermalSignal, show_temp_graph};
 use crate::i18n::{SUPPORTED, display_name_for, resolve_startup_locale};
 use crate::poll::{SharedMap, SharedSnapshot, spawn_poller};
-use crate::registry::{BackendStatus, backend_status, build_registry};
 use crate::settings::{SHADER_FPS_ALLOWED, UiSettings};
 use crate::shaders::{GraphStyle, ShaderGallery, show_shader_panel};
 use crate::theme::{self, ThemeChoice};
@@ -17,14 +16,13 @@ use crate::update_check::{UpdateChecker, UpdateStatus};
 use crate::write_queue::WriteQueue;
 use eframe::egui;
 use fancontrol_core::{
-    ChannelMap, CoreError, CurveEvalState, FanCurve, MetricSample, Profile, SensorKind,
-    evaluate_profile_step, is_cpu_temp_candidate, list_profiles, load_profile,
+    ChannelMap, CoreError, CurveEvalState, FanCurve, MetricSample, Profile, ProviderRegistry,
+    SensorKind, evaluate_profile_step, is_cpu_temp_candidate, list_profiles, load_profile,
     resolve_curve_temp_sensor, save_profile,
 };
 use fancontrol_metrics::{
     MetricSink, OtlpSink, SqliteMetricsStore, SqliteStoreConfig, default_metrics_db_path,
 };
-use fancontrol_plugins::ProviderRegistry;
 use graph_area::DomainPanel;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,34 +149,21 @@ enum PawnioDialogKind {
     NeedsAdmin,
 }
 
-#[derive(Debug, Clone)]
+/// Hardware backend state, translated every frame so a language switch applies to it.
+pub enum BackendStatus {
+    Disabled,
+    Ok(String),
+    NeedsAdmin,
+    NotInstalled,
+}
+
+/// What the binary wires into the UI.
 pub struct UiOptions {
-    pub include_mock: bool,
-    pub include_hw: bool,
+    pub registry: ProviderRegistry,
+    pub backend: BackendStatus,
+    /// Live gate of the host GPU / SSD sensors (Options toggle).
+    pub host_enabled: Arc<AtomicBool>,
     pub allow_hw_write: bool,
-}
-
-impl Default for UiOptions {
-    fn default() -> Self {
-        Self {
-            include_mock: true,
-            include_hw: true,
-            allow_hw_write: true,
-        }
-    }
-}
-
-fn detect_pawnio_dialog(include_hw: bool) -> Option<PawnioDialogKind> {
-    if !include_hw {
-        return None;
-    }
-    if !fancontrol_pawnio::is_installed() {
-        Some(PawnioDialogKind::NotInstalled)
-    } else if !fancontrol_pawnio::is_available() {
-        Some(PawnioDialogKind::NeedsAdmin)
-    } else {
-        None
-    }
 }
 
 pub fn run_native(options: UiOptions) -> Result<(), UiError> {
@@ -189,19 +174,17 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
         settings.language = Some(locale);
         settings.save();
     }
-    let built = build_registry(
-        options.include_mock,
-        options.include_hw,
-        options.allow_hw_write,
-        settings.show_host_sensors,
-    );
-    let host_enabled = built.host_enabled;
-    let reg = Arc::new(built.reg);
+    let UiOptions {
+        registry,
+        backend: status,
+        host_enabled,
+        allow_hw_write,
+    } = options;
+    host_enabled.store(settings.show_host_sensors, Ordering::Relaxed);
+    let reg = Arc::new(registry);
     let map = Arc::new(Mutex::new(ChannelMap::load_or_seed().unwrap_or_default()));
-    let status = backend_status(options.include_hw);
     let snapshot = spawn_poller(
         Arc::clone(&reg),
-        built.pawnio,
         Arc::clone(&map),
         Duration::from_millis(750),
     );
@@ -212,9 +195,13 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
         settings.last_profile_id = Some(profile.id.as_str().to_string());
         settings.save();
     }
-    let pawnio_dialog = detect_pawnio_dialog(options.include_hw);
+    let pawnio_dialog = match status {
+        BackendStatus::NotInstalled => Some(PawnioDialogKind::NotInstalled),
+        BackendStatus::NeedsAdmin => Some(PawnioDialogKind::NeedsAdmin),
+        BackendStatus::Disabled | BackendStatus::Ok(_) => None,
+    };
     // First-run writes consent only when the process actually allows PWM.
-    let show_writes_consent = options.allow_hw_write && !settings.writes_risk_acknowledged;
+    let show_writes_consent = allow_hw_write && !settings.writes_risk_acknowledged;
     // v0.7: Neon becomes the default look, also for upgrades. A one-time notice
     // (see `show_neon_intro_dialog`) offers to switch back to the classic theme.
     if !settings.neon_intro_shown {
@@ -270,7 +257,7 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
 
     let app = FanApp {
         reg,
-        options,
+        allow_hw_write,
         map,
         snapshot,
         writes,
@@ -415,7 +402,8 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
 struct FanApp {
     /// Kept to hand controls back to BIOS SmartFan on exit.
     reg: Arc<ProviderRegistry>,
-    options: UiOptions,
+    /// False with `--read-only`, or once the user declined the writes consent.
+    allow_hw_write: bool,
     map: SharedMap,
     snapshot: SharedSnapshot,
     writes: WriteQueue,
@@ -700,14 +688,14 @@ impl eframe::App for FanApp {
                 self.ui_graph_controls(ui);
                 ui.separator();
                 let write_capable =
-                    self.options.allow_hw_write && matches!(self.status, BackendStatus::Ok(_));
+                    self.allow_hw_write && matches!(self.status, BackendStatus::Ok(_));
                 if write_capable {
                     ui.colored_label(
                         theme::ok(ui.visuals()),
                         t!("top_bar.write_enabled").to_string(),
                     );
                 } else {
-                    let hint = if !self.options.allow_hw_write {
+                    let hint = if !self.allow_hw_write {
                         Some(t!("top_bar.write_disabled_flag_hint").to_string())
                     } else {
                         match &self.status {
@@ -762,7 +750,7 @@ impl eframe::App for FanApp {
                     self.ui_top_toggles(ui);
                 });
             }
-            if self.settings.auto_apply_curves && !self.options.allow_hw_write {
+            if self.settings.auto_apply_curves && !self.allow_hw_write {
                 ui.colored_label(
                     theme::warn(ui.visuals()),
                     t!("top_bar.curve_readonly_warning").to_string(),
@@ -782,7 +770,7 @@ impl eframe::App for FanApp {
                     t!("top_bar.write_error", error = err).to_string(),
                 );
             }
-            if !self.options.allow_hw_write {
+            if !self.allow_hw_write {
                 ui.small(t!("top_bar.sliders_locked").to_string());
             }
         });
@@ -1166,7 +1154,7 @@ impl eframe::App for FanApp {
                                         )
                                         .changed();
                                     if self.settings.auto_apply_curves
-                                        && !self.options.allow_hw_write
+                                        && !self.allow_hw_write
                                     {
                                         ui.colored_label(
                                             theme::warn(ui.visuals()),
@@ -1743,7 +1731,7 @@ impl FanApp {
         // missing-temperature failsafe would briefly blast every fan at startup.
         if self.settings.auto_apply_curves
             && snap.tick > 0
-            && self.options.allow_hw_write
+            && self.allow_hw_write
             && !self.show_writes_consent
             && self.last_curve_apply.elapsed() >= Duration::from_millis(1000)
         {
@@ -1772,7 +1760,7 @@ impl FanApp {
             if self.is_user_locked(&ctrl) {
                 continue;
             }
-            if !self.options.allow_hw_write && !ctrl.starts_with("mock.") {
+            if !self.allow_hw_write && !ctrl.starts_with("mock.") {
                 continue;
             }
             if self.last_applied_duty.get(&ctrl) == Some(&duty) {
@@ -1826,7 +1814,7 @@ impl FanApp {
         if self.show_writes_consent {
             return;
         }
-        if !self.options.allow_hw_write && !id.starts_with("mock.") {
+        if !self.allow_hw_write && !id.starts_with("mock.") {
             return;
         }
         let percent = duty.round().clamp(0.0, 100.0) as u8;

@@ -5,22 +5,19 @@
 - Allow third parties (and us) to add sensors and controls without forking core logic
 - Keep the core small and stable
 
-## Core traits (implemented)
+## Core trait (implemented)
 
-Located in `fancontrol-plugins` (IDs use core `SensorId` / `ControlId` types):
+Located in `fancontrol-core` (`provider.rs`):
 
 ```rust
-pub trait SensorProvider {
+pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     fn sensors(&self) -> Vec<SensorDescriptor>;
-    fn read(&self, id: &SensorId) -> Result<f64>;
-}
-
-pub trait ControlProvider {
-    fn name(&self) -> &str;
+    fn sample(&self) -> Sample; // every reading at once; absent channels are left out
+    // Fan outputs, optional:
     fn controls(&self) -> Vec<ControlDescriptor>;
-    fn set_duty(&self, id: &ControlId, percent: u8) -> Result<()>;
-    fn get_duty(&self, id: &ControlId) -> Result<u8>;
+    fn set_duty(&self, id: &ControlId, percent: u8) -> Result<(), ProviderError>;
+    fn restore_auto(&self) -> Result<(), ProviderError>;
 }
 ```
 

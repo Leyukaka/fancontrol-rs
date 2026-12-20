@@ -10,11 +10,14 @@
 
 use clap::{Parser, Subcommand};
 use fancontrol_core::{
-    ChannelMap, ControlId, CurveEvalState, FanCurve, Profile, SensorId, SensorKind, evaluate_curve,
-    evaluate_profile_step, load_profile, save_profile,
+    ChannelMap, ControlId, CurveEvalState, FanCurve, Profile, ProviderRegistry, SensorKind,
+    evaluate_curve, evaluate_profile_step, load_profile, save_profile,
 };
-use fancontrol_plugins::{HostSensorProvider, MockProvider, ProviderRegistry};
-use std::collections::HashMap;
+use fancontrol_pawnio::PawnioProvider;
+use fancontrol_plugins::{HostSensorProvider, MockProvider};
+use fancontrol_ui::BackendStatus;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -215,65 +218,43 @@ impl Drop for FirmwareRestoreGuard {
     }
 }
 
-fn build_registry(include_mock: bool, include_hw: bool, allow_hw_write: bool) -> ProviderRegistry {
+/// Assemble the providers. `host_enabled` gates the GPU / SSD sensors live.
+fn build_registry(
+    include_mock: bool,
+    include_hw: bool,
+    allow_hw_write: bool,
+    host_enabled: Arc<AtomicBool>,
+) -> (ProviderRegistry, BackendStatus) {
     let mut reg = ProviderRegistry::new();
+    let mut status = BackendStatus::Disabled;
     if include_mock {
-        reg.register_both(MockProvider::new());
+        reg.register(MockProvider::new());
     }
     if include_hw {
-        let p = fancontrol_pawnio::try_provider_with_writes(allow_hw_write);
+        let p = PawnioProvider::probe(allow_hw_write);
+        let report = p.detection_report();
         tracing::info!(
             devices = p.device_count(),
             write_enabled = p.write_enabled(),
-            "PawnIO provider probed\n{}",
-            p.detection_report()
+            "PawnIO provider probed\n{report}"
         );
-        let report = p.detection_report();
-        let count = p.device_count();
-        if count == 0 {
-            tracing::warn!("no supported Super I/O HWM opened\n{report}");
+        if p.device_count() == 0 {
+            tracing::warn!("no supported Super I/O HWM opened");
         }
-        let arc = std::sync::Arc::new(p);
-        reg.register_sensor_provider(Box::new(ArcSensor(arc.clone())));
-        reg.register_control_provider(Box::new(ArcControl(arc)));
+        status = if fancontrol_pawnio::is_available() {
+            let detail = report
+                .lines()
+                .find(|l| l.starts_with("slot") || l.contains("Super I/O"));
+            BackendStatus::Ok(detail.unwrap_or("executor open").to_string())
+        } else if fancontrol_pawnio::is_installed() {
+            BackendStatus::NeedsAdmin
+        } else {
+            BackendStatus::NotInstalled
+        };
+        reg.register(p);
     }
-    // Best-effort GPU/SSD (nvidia-smi / DeviceIoControl) - host path
-    reg.register_sensor_provider(Box::new(HostSensorProvider::new()));
-    reg
-}
-
-/// Thin Arc adapters so one PawnioProvider instance serves both traits.
-struct ArcSensor(std::sync::Arc<fancontrol_pawnio::PawnioProvider>);
-struct ArcControl(std::sync::Arc<fancontrol_pawnio::PawnioProvider>);
-
-impl fancontrol_plugins::SensorProvider for ArcSensor {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-    fn sensors(&self) -> Vec<fancontrol_core::SensorDescriptor> {
-        self.0.sensors()
-    }
-    fn read(&self, id: &SensorId) -> fancontrol_plugins::Result<f64> {
-        self.0.read(id)
-    }
-}
-
-impl fancontrol_plugins::ControlProvider for ArcControl {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-    fn controls(&self) -> Vec<fancontrol_core::ControlDescriptor> {
-        self.0.controls()
-    }
-    fn set_duty(&self, id: &ControlId, percent: u8) -> fancontrol_plugins::Result<()> {
-        self.0.set_duty(id, percent)
-    }
-    fn get_duty(&self, id: &ControlId) -> fancontrol_plugins::Result<u8> {
-        self.0.get_duty(id)
-    }
-    fn restore_auto(&self) -> fancontrol_plugins::Result<()> {
-        self.0.restore_auto()
-    }
+    reg.register(HostSensorProvider::with_enabled(host_enabled));
+    (reg, status)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -297,14 +278,22 @@ fn main() -> anyhow::Result<()> {
         tracing::info!("mock provider enabled (--mock)");
     }
 
+    // Every CLI command wants the host sensors.
+    let cli_registry = |allow_write: bool| {
+        let host_enabled = Arc::new(AtomicBool::new(true));
+        build_registry(include_mock, include_hw, allow_write, host_enabled).0
+    };
+
     // Double-click / bare `fancontrol-rs.exe` → desktop UI
     match cli.command.unwrap_or(Commands::Ui) {
         Commands::ListSensors => {
-            let reg = build_registry(include_mock, include_hw, allow_hw_write);
+            let reg = cli_registry(allow_hw_write);
             let map = ChannelMap::load_or_seed().unwrap_or_default();
             println!("Sensors:");
-            for s in reg.all_sensors() {
-                let value = reg.read_sensor(&s.id).ok();
+            let sensors = reg.sensors();
+            let sample = reg.sample();
+            for s in &sensors {
+                let value = sample.sensors.get(s.id.as_str());
                 let unit = s.unit.as_deref().unwrap_or("");
                 let val_str = value
                     .map(|v| format!("{v:.1}{unit}"))
@@ -318,17 +307,18 @@ fn main() -> anyhow::Result<()> {
                     prov = s.provider,
                 );
             }
-            if reg.all_sensors().is_empty() {
+            if sensors.is_empty() {
                 println!("  (none - try without --hw-only, or check backend-status)");
             }
         }
         Commands::ListControls => {
-            let reg = build_registry(include_mock, include_hw, allow_hw_write);
+            let reg = cli_registry(allow_hw_write);
             let map = ChannelMap::load_or_seed().unwrap_or_default();
             println!("Controls (duty is read-only current PWM %):");
-            for c in reg.all_controls() {
-                let duty = reg.get_duty(&c.id).ok();
-                let duty_str = duty
+            let duties = reg.sample().duties;
+            for c in reg.controls() {
+                let duty_str = duties
+                    .get(c.id.as_str())
                     .map(|d| format!("{d}%"))
                     .unwrap_or_else(|| "n/a".into());
                 let label = map.control_name(c.id.as_str(), &c.name);
@@ -342,10 +332,16 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Commands::Read { id } => {
-            let reg = build_registry(include_mock, include_hw, false);
-            let sid = SensorId::new(id);
-            let v = reg.read_sensor(&sid)?;
-            println!("{sid} = {v}");
+            let reg = cli_registry(false);
+            let sample = reg.sample();
+            for e in &sample.errors {
+                eprintln!("warn: {e}");
+            }
+            let v = sample
+                .sensors
+                .get(&id)
+                .ok_or_else(|| anyhow::anyhow!("no reading for sensor {id}"))?;
+            println!("{id} = {v}");
         }
         Commands::SetDuty { id, percent } => {
             if id.starts_with("pawnio.") && !allow_hw_write {
@@ -360,16 +356,18 @@ fn main() -> anyhow::Result<()> {
                 );
                 thread::sleep(Duration::from_millis(1500));
             }
-            let reg = build_registry(include_mock, include_hw, allow_hw_write);
+            let reg = cli_registry(allow_hw_write);
             let cid = ControlId::new(id);
             reg.set_duty(&cid, percent)?;
-            let now = reg.get_duty(&cid)?;
-            println!("Set {cid} → {now}%");
+            match reg.sample().duties.get(cid.as_str()) {
+                Some(now) => println!("Set {cid} → {now}%"),
+                None => println!("Set {cid} → {percent}% (no duty readback)"),
+            }
         }
         Commands::BackendStatus => {
             println!("{}", fancontrol_pawnio::status_message());
             println!("available={}", fancontrol_pawnio::is_available());
-            let p = fancontrol_pawnio::try_provider();
+            let p = PawnioProvider::probe(false);
             println!("\nProvider probe:\n{}", p.detection_report());
             println!("opened_devices={}", p.device_count());
             println!("hw_write_enabled={}", p.write_enabled());
@@ -427,7 +425,7 @@ fn main() -> anyhow::Result<()> {
             interval_ms,
             all,
         } => {
-            let reg = build_registry(include_mock, include_hw, false);
+            let reg = cli_registry(false);
             let map = ChannelMap::load_or_seed().unwrap_or_default();
             let times = times.max(1);
             for n in 0..times {
@@ -441,7 +439,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Commands::Watch { interval_ms, all } => {
-            let reg = build_registry(include_mock, include_hw, false);
+            let reg = cli_registry(false);
             let map = ChannelMap::load_or_seed().unwrap_or_default();
             println!("Watching (read-only). Ctrl+C to stop.\n");
             loop {
@@ -460,14 +458,7 @@ fn main() -> anyhow::Result<()> {
             percent,
             hold_ms,
         } => {
-            run_test_duty(
-                &control,
-                percent,
-                hold_ms,
-                include_mock,
-                include_hw,
-                allow_hw_write,
-            )?;
+            run_test_duty(&control, percent, hold_ms, allow_hw_write, cli_registry)?;
         }
         Commands::Run {
             profile,
@@ -486,11 +477,7 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("WARNING: profile apply will write hardware duties. 1.5s to abort…");
                 thread::sleep(Duration::from_millis(1500));
             }
-            let reg = Arc::new(build_registry(
-                include_mock,
-                include_hw,
-                allow_hw_write && do_apply,
-            ));
+            let reg = Arc::new(cli_registry(allow_hw_write && do_apply));
             let _restore = do_apply.then(|| FirmwareRestoreGuard::install(&reg));
             let profile = load_profile(&profile)?;
             let mut states: HashMap<String, CurveEvalState> = HashMap::new();
@@ -504,14 +491,14 @@ fn main() -> anyhow::Result<()> {
             );
             let mut i: u64 = 0;
             while Instant::now() < deadline {
-                let mut temps = HashMap::new();
-                for s in reg.all_sensors() {
-                    if s.kind == SensorKind::Temperature
-                        && let Ok(v) = reg.read_sensor(&s.id)
-                    {
-                        temps.insert(s.id.as_str().to_string(), v);
-                    }
-                }
+                let mut temps = reg.sample().sensors;
+                let temp_ids: HashSet<String> = reg
+                    .sensors()
+                    .into_iter()
+                    .filter(|s| s.kind == SensorKind::Temperature)
+                    .map(|s| s.id.as_str().to_string())
+                    .collect();
+                temps.retain(|id, _| temp_ids.contains(id));
                 let step = evaluate_profile_step(&profile, &temps, &mut states);
                 for err in &step.errors {
                     eprintln!("  warn: {err}");
@@ -626,9 +613,18 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Commands::Ui => {
-            let opts = fancontrol_ui::UiOptions {
+            // Off until the UI has loaded the user's Options toggle.
+            let host_enabled = Arc::new(AtomicBool::new(false));
+            let (registry, backend) = build_registry(
                 include_mock,
                 include_hw,
+                allow_hw_write,
+                Arc::clone(&host_enabled),
+            );
+            let opts = fancontrol_ui::UiOptions {
+                registry,
+                backend,
+                host_enabled,
                 allow_hw_write,
             };
             // Ensure seed map exists for labels
@@ -733,109 +729,104 @@ fn chrono_like_now() -> String {
     format!("unix={secs}")
 }
 
+/// One block of `sample` output. A row without text has no value worth showing;
+/// `--all` lists it as `n/a`.
+fn print_section(
+    title: &str,
+    none: &str,
+    ids: impl Iterator<Item = (String, Option<String>)>,
+    show_all: bool,
+) {
+    println!("{title}:");
+    let mut any = false;
+    for (id, line) in ids {
+        match line {
+            Some(line) => {
+                any = true;
+                println!("  {id:>28}  {line}");
+            }
+            None if show_all => println!("  {id:>28}  n/a"),
+            None => {}
+        }
+    }
+    if !any {
+        println!("  ({none})");
+    }
+}
+
 fn print_sample(reg: &ProviderRegistry, map: &ChannelMap, show_all: bool) {
-    println!("Temperatures:");
-    let mut any_t = false;
-    for s in reg.all_sensors() {
-        if s.kind != SensorKind::Temperature {
-            continue;
-        }
-        match reg.read_sensor(&s.id) {
-            Ok(v) => {
-                any_t = true;
-                let label = map.sensor_name(s.id.as_str(), &s.name);
-                println!("  {:>28}  {v:6.1} °C  ({label})", s.id);
-            }
-            Err(e) => {
-                if show_all {
-                    println!("  {:>28}  n/a ({e})", s.id);
-                }
-            }
-        }
-    }
-    if !any_t {
-        println!("  (none with valid readings)");
-    }
-
-    println!("Power:");
-    let mut any_p = false;
-    for s in reg.all_sensors() {
-        if s.kind != SensorKind::Power {
-            continue;
-        }
-        match reg.read_sensor(&s.id) {
-            Ok(v) => {
-                // Skip first-tick 0 W package samples unless --all (ΔE/Δt needs 2 reads).
-                if !show_all && v <= 0.0 && s.id.as_str().contains("power.package") {
-                    continue;
-                }
-                any_p = true;
-                let label = map.sensor_name(s.id.as_str(), &s.name);
-                let unit = s.unit.as_deref().unwrap_or("W");
-                println!("  {:>28}  {v:7.1} {unit}  ({label})", s.id);
-            }
-            Err(e) => {
-                if show_all {
-                    println!("  {:>28}  n/a ({e})", s.id);
-                }
-            }
-        }
-    }
-    if !any_p {
-        println!("  (none yet - package W needs 2+ samples; use --all or re-run)");
-    }
-
-    println!("Fan RPM:");
-    let mut any_f = false;
-    for s in reg.all_sensors() {
-        if s.kind != SensorKind::FanRpm {
-            continue;
-        }
-        match reg.read_sensor(&s.id) {
-            Ok(v) => {
-                if !show_all && v < 1.0 {
-                    continue;
-                }
-                any_f = true;
-                let label = map.sensor_name(s.id.as_str(), &s.name);
-                println!("  {:>28}  {v:7.0} RPM  ({label})", s.id);
-            }
-            Err(e) => {
-                if show_all {
-                    println!("  {:>28}  n/a ({e})", s.id);
-                }
-            }
-        }
-    }
-    if !any_f {
-        println!("  (none with valid readings)");
-    }
-
-    println!("Control duty (read):");
-    let mut any_c = false;
-    for c in reg.all_controls() {
-        match reg.get_duty(&c.id) {
-            Ok(d) => {
-                if !show_all && d == 0 {
-                    continue;
-                }
-                any_c = true;
-                let label = map.control_name(c.id.as_str(), &c.name);
-                let rpm = c.rpm_sensor.as_ref().map(|s| s.as_str()).unwrap_or("-");
-                println!(
-                    "  {:>28}  {d:3}%  {label}  writable={}  rpm={rpm}",
-                    c.id, c.writable
-                );
-            }
-            Err(e) => {
-                if show_all {
-                    println!("  {:>28}  n/a ({e})", c.id);
-                }
-            }
-        }
-    }
-    if !any_c {
-        println!("  (none with non-zero duty - use --all to list zeros)");
+    let sensors = reg.sensors();
+    let sample = reg.sample();
+    let rows = |kind: SensorKind, format: fn(f64) -> String, hide: fn(&str, f64) -> bool| {
+        let (sensors, sample) = (&sensors, &sample);
+        sensors
+            .iter()
+            .filter(move |s| s.kind == kind)
+            .map(move |s| {
+                let id = s.id.as_str();
+                let line = sample
+                    .sensors
+                    .get(id)
+                    .filter(|v| show_all || !hide(id, **v))
+                    .map(|v| format!("{}  ({})", format(*v), map.sensor_name(id, &s.name)));
+                (id.to_string(), line)
+            })
+    };
+    print_section(
+        "Temperatures",
+        "none with valid readings",
+        rows(
+            SensorKind::Temperature,
+            |v| format!("{v:6.1} °C"),
+            |_, _| false,
+        ),
+        show_all,
+    );
+    print_section(
+        "Power",
+        "none yet - package W needs 2+ samples; use --all or re-run",
+        rows(
+            SensorKind::Power,
+            |v| format!("{v:7.1} W"),
+            // First-tick 0 W package samples: ΔE/Δt needs 2 reads.
+            |id, v| v <= 0.0 && id.contains("power.package"),
+        ),
+        show_all,
+    );
+    print_section(
+        "Fan RPM",
+        "none with valid readings",
+        rows(
+            SensorKind::FanRpm,
+            |v| format!("{v:7.0} RPM"),
+            |_, v| v < 1.0,
+        ),
+        show_all,
+    );
+    let duties = reg.controls().into_iter().map(|c| {
+        let id = c.id.as_str();
+        let line = sample
+            .duties
+            .get(id)
+            .filter(|d| show_all || **d > 0)
+            .map(|d| {
+                format!(
+                    "{d:3}%  {}  writable={}  rpm={}",
+                    map.control_name(id, &c.name),
+                    c.writable,
+                    c.rpm_sensor.as_ref().map_or("-", |s| s.as_str())
+                )
+            });
+        (id.to_string(), line)
+    });
+    print_section(
+        "Control duty (read)",
+        "none with non-zero duty - use --all to list zeros",
+        duties,
+        show_all,
+    );
+    for e in &sample.errors {
+        eprintln!("warn: {e}");
     }
 }
 
@@ -843,9 +834,8 @@ fn run_test_duty(
     control: &str,
     percent: u8,
     hold_ms: u64,
-    include_mock: bool,
-    include_hw: bool,
     allow_hw_write: bool,
+    registry: impl Fn(bool) -> ProviderRegistry,
 ) -> anyhow::Result<()> {
     if control.starts_with("pawnio.") && !allow_hw_write {
         anyhow::bail!(
@@ -854,19 +844,24 @@ fn run_test_duty(
         );
     }
     let percent = percent.min(100);
-    let reg = Arc::new(build_registry(include_mock, include_hw, allow_hw_write));
+    let reg = Arc::new(registry(allow_hw_write));
     // Declared before any write: also covers `?` returns and Ctrl+C mid-hold.
     let _restore = FirmwareRestoreGuard::install(&reg);
     let cid = ControlId::new(control);
 
-    let ctrl_meta = reg
-        .all_controls()
+    let rpm_id = reg
+        .controls()
         .into_iter()
-        .find(|c| c.id.as_str() == control);
-    let rpm_id = ctrl_meta.and_then(|c| c.rpm_sensor);
-
-    let baseline_duty = reg.get_duty(&cid).ok();
-    let baseline_rpm = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
+        .find(|c| c.id == cid)
+        .and_then(|c| c.rpm_sensor);
+    let read = || {
+        let sample = reg.sample();
+        let rpm = rpm_id
+            .as_ref()
+            .and_then(|id| sample.sensors.get(id.as_str()));
+        (sample.duties.get(control).copied(), rpm.copied())
+    };
+    let (baseline_duty, baseline_rpm) = read();
 
     println!("test-duty on {control}");
     match baseline_duty {
@@ -885,14 +880,13 @@ fn run_test_duty(
     reg.set_duty(&cid, percent)?;
     // NCT668x PWM-out register can lag one EC poll after a command write.
     thread::sleep(Duration::from_millis(100));
-    let after = reg.get_duty(&cid).ok();
+    let (after, _) = read();
     println!("  applied duty={after:?}% (target {percent}%)");
 
     let steps = (hold_ms / 500).max(1);
     for i in 0..steps {
         thread::sleep(Duration::from_millis(500));
-        let d = reg.get_duty(&cid).ok();
-        let rpm = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
+        let (d, rpm) = read();
         println!("  hold {i}: duty={d:?}% rpm={rpm:?}");
     }
 
@@ -900,8 +894,7 @@ fn run_test_duty(
         println!("  restoring baseline {b}%…");
         reg.set_duty(&cid, b)?;
         thread::sleep(Duration::from_millis(500));
-        let restored = reg.get_duty(&cid).ok();
-        let rpm_restored = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
+        let (restored, rpm_restored) = read();
         println!("  restored duty={restored:?}% rpm={rpm_restored:?}");
         if restored != Some(b) {
             eprintln!("warn: restored duty {restored:?}% != baseline {b}%");
@@ -910,7 +903,7 @@ fn run_test_duty(
         println!("  restoring BIOS auto…");
         reg.restore_all();
         thread::sleep(Duration::from_millis(500));
-        let rpm_restored = rpm_id.as_ref().and_then(|id| reg.read_sensor(id).ok());
+        let (_, rpm_restored) = read();
         println!("  restored BIOS auto  rpm={rpm_restored:?}");
     }
     Ok(())
@@ -1028,12 +1021,11 @@ fn run_demo(seconds: u64, start_temp: f64) -> anyhow::Result<()> {
     mock.set_sensor_value("mock.cpu_temp", start_temp);
 
     let mut reg = ProviderRegistry::new();
-    reg.register_both(mock.clone());
+    reg.register(mock.clone());
 
     let curve = FanCurve::linear("demo", "Demo", 30.0, 80.0, 20, 100);
     let mut state = CurveEvalState::default();
     let control = ControlId::new("mock.cpu_fan");
-    let sensor = SensorId::new("mock.cpu_temp");
 
     println!(
         "Demo: applying curve '{}' for {seconds}s (start temp={start_temp}°C) [mock only]",
@@ -1044,13 +1036,10 @@ fn run_demo(seconds: u64, start_temp: f64) -> anyhow::Result<()> {
     for i in 0..steps {
         let t = start_temp + (i as f64) * 2.5 - if i > steps / 2 { 8.0 } else { 0.0 };
         mock.set_sensor_value("mock.cpu_temp", t);
-        let temp = reg.read_sensor(&sensor)?;
-        let duty = evaluate_curve(&curve, temp, Some(&mut state));
+        let duty = evaluate_curve(&curve, t, Some(&mut state));
         reg.set_duty(&control, duty)?;
-        let rpm = reg
-            .read_sensor(&SensorId::new("mock.cpu_fan_rpm"))
-            .unwrap_or(0.0);
-        println!("  t={i:02}  temp={temp:5.1}°C  duty={duty:3}%  rpm={rpm:.0}");
+        let rpm = reg.sample().sensors["mock.cpu_fan_rpm"];
+        println!("  t={i:02}  temp={t:5.1}°C  duty={duty:3}%  rpm={rpm:.0}");
         thread::sleep(Duration::from_millis(400));
     }
     Ok(())

@@ -1,7 +1,6 @@
 //! Background hardware write queue (keeps egui thread off EC sleeps).
 
-use fancontrol_core::ControlId;
-use fancontrol_plugins::ProviderRegistry;
+use fancontrol_core::{ControlId, ProviderRegistry};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;

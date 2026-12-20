@@ -1,7 +1,7 @@
 //! Unified Super I/O device handle (banked NCT + EC NCT668x + ITE IT87xx).
 
 use crate::it87::It87Device;
-use crate::nct668::{HwmSample, Nct668Device};
+use crate::nct668::Nct668Device;
 use crate::superio::{DetectedChip, NctBankedDevice, TempSource};
 
 /// Duty percent to the 8-bit PWM register scale (100 % = 255).
@@ -11,6 +11,25 @@ pub(crate) fn percent_to_pwm(percent: u8) -> u8 {
 
 pub(crate) fn pwm_to_percent(raw: u8) -> u8 {
     (f64::from(raw) / 2.55).round() as u8
+}
+
+/// One fan header output.
+#[derive(Debug, Clone, Copy)]
+pub struct ControlSlot {
+    pub slot: usize,
+    /// Paired tachometer index.
+    pub fan: usize,
+    /// False when only the BIOS can drive this header.
+    pub writable: bool,
+}
+
+/// One complete HWM poll (temps by name, fans by index, duties by control slot).
+/// Channels without a reading are left out.
+#[derive(Debug, Clone, Default)]
+pub struct HwmSample {
+    pub temps: Vec<(&'static str, f64)>,
+    pub fans: Vec<(usize, f64)>,
+    pub duties: Vec<(usize, u8)>,
 }
 
 pub enum SuperIoDevice {
@@ -59,16 +78,20 @@ impl SuperIoDevice {
         }
     }
 
-    /// (control_slot, optional paired fan index)
-    pub fn control_slots(&self) -> Vec<(usize, Option<usize>)> {
+    pub fn controls(&self) -> Vec<ControlSlot> {
+        let paired = |n: usize| {
+            (0..n)
+                .map(|slot| ControlSlot {
+                    slot,
+                    fan: slot,
+                    writable: true,
+                })
+                .collect()
+        };
         match self {
-            Self::Banked(d) => (0..d.control_count()).map(|i| (i, Some(i))).collect(),
-            Self::Nct668(d) => d
-                .control_slots()
-                .into_iter()
-                .map(|(slot, fan)| (slot, Some(fan)))
-                .collect(),
-            Self::It87(d) => (0..d.control_count()).map(|i| (i, Some(i))).collect(),
+            Self::Banked(d) => paired(d.control_count()),
+            Self::Nct668(d) => d.controls(),
+            Self::It87(d) => paired(d.control_count()),
         }
     }
 
@@ -77,51 +100,6 @@ impl SuperIoDevice {
             Self::Banked(d) => d.temp_sources(),
             Self::Nct668(d) => d.temp_sources(),
             Self::It87(d) => d.temp_sources(),
-        }
-    }
-
-    pub fn read_temp_named(&self, name: &str) -> Result<Option<f64>, String> {
-        match self {
-            Self::Banked(d) => {
-                for ts in d.temp_sources() {
-                    if ts.name == name {
-                        return d.read_temp_c(ts.reg, ts.half);
-                    }
-                }
-                Err(format!("unknown temp {name}"))
-            }
-            Self::Nct668(d) => {
-                for ts in d.temp_sources() {
-                    if ts.name == name {
-                        return d.read_temp_c(ts.reg);
-                    }
-                }
-                Err(format!("unknown temp {name}"))
-            }
-            Self::It87(d) => {
-                for ts in d.temp_sources() {
-                    if ts.name == name {
-                        return d.read_temp_c(ts.reg);
-                    }
-                }
-                Err(format!("unknown temp {name}"))
-            }
-        }
-    }
-
-    pub fn read_fan_rpm(&self, index: usize) -> Result<Option<f64>, String> {
-        match self {
-            Self::Banked(d) => d.read_fan_rpm(index),
-            Self::Nct668(d) => d.read_fan_rpm(index),
-            Self::It87(d) => d.read_fan_rpm(index),
-        }
-    }
-
-    pub fn read_duty_percent(&self, control_slot: usize) -> Result<u8, String> {
-        match self {
-            Self::Banked(d) => d.read_duty_percent(control_slot),
-            Self::Nct668(d) => d.read_duty_percent(control_slot),
-            Self::It87(d) => d.read_duty_percent(control_slot),
         }
     }
 

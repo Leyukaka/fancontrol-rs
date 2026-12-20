@@ -215,7 +215,7 @@ impl FanApp {
 
                             let enabled = c.writable
                                 && !self.show_writes_consent
-                                && (self.options.allow_hw_write || c.id.starts_with("mock."));
+                                && (self.allow_hw_write || c.id.starts_with("mock."));
 
                             if c.duty.is_none() {
                                 ui.weak(format!("duty {}", t!("common.na")));

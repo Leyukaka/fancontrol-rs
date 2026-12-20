@@ -27,8 +27,8 @@
 
 | Crate | Responsibility |
 |-------|----------------|
-| `fancontrol-core` | Domain models (Sensor, Control, Curve, Profile), curve eval, channel map, config paths, `MetricSample` |
-| `fancontrol-plugins` | Traits (`SensorProvider` / `ControlProvider`), registry, mock, host sensors |
+| `fancontrol-core` | Domain models (Sensor, Control, Curve, Profile), curve eval, channel map, config paths, `MetricSample`, `Provider` trait + `ProviderRegistry` |
+| `fancontrol-plugins` | Mock and host sensor providers |
 | `fancontrol-pawnio` | PawnIOLib FFI, LpcIO modules, Super I/O detect, NCT668x EC HWM |
 | `fancontrol-metrics` | Metric sinks: SQLite store, CSV export, OTEL (v0.4) |
 | `fancontrol-ui` | Desktop UI (egui + eframe **0.36**): live view, sliders, curves, graph, options |
@@ -46,7 +46,7 @@ Workspace version: **0.7.7** (see root `Cargo.toml`).
 
 ### 2. Plugin / provider system
 
-- Traits live in `fancontrol-plugins`.
+- The `Provider` trait (hardware port) lives in `fancontrol-core`; backends depend on core only, and the binary is the single place that assembles them.
 - **v1 shipping model**: official providers **compiled in** (mock, host, pawnio). Dynamic `.dll` plugins later.
 - Host sensors avoid PowerShell: GPU multi-metric via fixed-path `nvidia-smi`; storage via `DeviceIoControl` temperature property.
 
@@ -76,7 +76,7 @@ Hardware (PawnIO) + Host (nvidia-smi / storage IOCTL) + Mock
    UI (display + user input) / CLI
    Metric sinks: SQLite / OTEL (opt-in, background)
         ↓
-   Write queue → ControlProvider::set_duty  (only if allow_hw_write)
+   Write queue → ProviderRegistry::set_duty  (only if allow_hw_write)
 ```
 
 Metrics details: `specs/07-metrics-telemetry.md`.

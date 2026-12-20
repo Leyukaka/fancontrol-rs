@@ -17,7 +17,6 @@ mod i18n;
 mod memory;
 mod panel_metrics;
 mod poll;
-mod registry;
 mod settings;
 mod shaders;
 mod theme;
@@ -25,7 +24,7 @@ mod tray;
 mod update_check;
 mod write_queue;
 
-pub use app::UiOptions;
+pub use app::{BackendStatus, UiOptions};
 
 use std::fmt;
 

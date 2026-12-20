@@ -1366,7 +1366,6 @@ name = "fancontrol-pawnio"
 version = "0.7.7"
 dependencies = [
  "fancontrol-core",
- "fancontrol-plugins",
  "libloading 0.9.1",
  "tracing",
  "windows-sys 0.101.0",
@@ -1377,7 +1376,6 @@ name = "fancontrol-plugins"
 version = "0.7.7"
 dependencies = [
  "fancontrol-core",
- "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.101.0",
 ]
@@ -1409,7 +1407,6 @@ dependencies = [
  "egui_plot",
  "fancontrol-core",
  "fancontrol-metrics",
- "fancontrol-pawnio",
  "fancontrol-plugins",
  "rust-i18n",
  "serde",

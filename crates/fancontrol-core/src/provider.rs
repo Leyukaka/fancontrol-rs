@@ -1,68 +1,59 @@
-//! Provider traits for sensors and fan controls.
+//! Hardware port: what a sensor / fan backend offers to the rest of the app.
 
-use fancontrol_core::{ControlDescriptor, ControlId, SensorDescriptor, SensorId};
+use crate::models::{ControlDescriptor, ControlId, SensorDescriptor};
+use std::collections::HashMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-pub type Result<T> = std::result::Result<T, PluginError>;
-
 #[derive(Debug, Error)]
-pub enum PluginError {
-    #[error("sensor not found: {0}")]
-    SensorNotFound(String),
-
+pub enum ProviderError {
     #[error("control not found: {0}")]
     ControlNotFound(String),
 
     #[error("control is not writable: {0}")]
     NotWritable(String),
 
-    #[error("backend unavailable: {0}")]
-    BackendUnavailable(String),
-
     #[error("I/O error: {0}")]
     Io(String),
-
-    #[error("{0}")]
-    Other(String),
 }
 
-/// Provides temperature / RPM / other sensor readings.
-pub trait SensorProvider: Send + Sync {
+/// Every value readable right now, keyed by sensor / control id. A channel that has
+/// no reading (disconnected header, BIOS-driven duty) is simply absent; `errors`
+/// only holds real failures.
+///
+/// Units: °C, RPM, V, W, duty in percent.
+#[derive(Debug, Clone, Default)]
+pub struct Sample {
+    pub sensors: HashMap<String, f64>,
+    pub duties: HashMap<String, u8>,
+    pub errors: Vec<String>,
+}
+
+/// A source of sensor readings, optionally with controllable fan outputs.
+pub trait Provider: Send + Sync {
     /// Short stable name (e.g. `"mock"`, `"pawnio"`).
     fn name(&self) -> &str;
 
-    /// List all sensors currently available from this provider.
     fn sensors(&self) -> Vec<SensorDescriptor>;
 
-    /// Read the current value for a sensor.
-    ///
-    /// Convention:
-    /// - Temperature → °C
-    /// - FanRpm → revolutions per minute
-    /// - Voltage → volts
-    /// - Power → watts
-    fn read(&self, id: &SensorId) -> Result<f64>;
-}
+    /// Read everything in one go, so a backend can batch its bus transactions.
+    fn sample(&self) -> Sample;
 
-/// Provides controllable fan / PWM outputs.
-pub trait ControlProvider: Send + Sync {
-    fn name(&self) -> &str;
-
-    fn controls(&self) -> Vec<ControlDescriptor>;
+    fn controls(&self) -> Vec<ControlDescriptor> {
+        Vec::new()
+    }
 
     /// Set duty cycle 0..=100 (%).
-    fn set_duty(&self, id: &ControlId, percent: u8) -> Result<()>;
-
-    /// Read last-set or reported duty cycle 0..=100 (%).
-    fn get_duty(&self, id: &ControlId) -> Result<u8>;
+    fn set_duty(&self, id: &ControlId, _percent: u8) -> Result<(), ProviderError> {
+        Err(ProviderError::ControlNotFound(id.to_string()))
+    }
 
     /// Hand every control this provider has written back to firmware (BIOS
     /// SmartFan / auto) control. Called on exit so fans never stay pinned at
-    /// the last manual duty. Default: nothing to restore.
-    fn restore_auto(&self) -> Result<()> {
+    /// the last manual duty.
+    fn restore_auto(&self) -> Result<(), ProviderError> {
         Ok(())
     }
 }
@@ -70,8 +61,7 @@ pub trait ControlProvider: Send + Sync {
 /// Aggregates multiple providers for discovery and access.
 #[derive(Default)]
 pub struct ProviderRegistry {
-    sensors: Vec<Box<dyn SensorProvider>>,
-    controls: Vec<Box<dyn ControlProvider>>,
+    providers: Vec<Box<dyn Provider>>,
     /// Set first thing in [`Self::restore_all`]; checked by writers under
     /// `write_gate` so no duty can land after the hand-back to firmware.
     released: AtomicBool,
@@ -85,74 +75,44 @@ impl ProviderRegistry {
         Self::default()
     }
 
-    pub fn register_sensor_provider(&mut self, provider: Box<dyn SensorProvider>) {
-        tracing::info!(provider = provider.name(), "registered sensor provider");
-        self.sensors.push(provider);
+    pub fn register(&mut self, provider: impl Provider + 'static) {
+        tracing::info!(provider = provider.name(), "registered provider");
+        self.providers.push(Box::new(provider));
     }
 
-    pub fn register_control_provider(&mut self, provider: Box<dyn ControlProvider>) {
-        tracing::info!(provider = provider.name(), "registered control provider");
-        self.controls.push(provider);
+    pub fn sensors(&self) -> Vec<SensorDescriptor> {
+        self.providers.iter().flat_map(|p| p.sensors()).collect()
     }
 
-    /// Register a type that implements both traits (e.g. MockProvider).
-    pub fn register_both<P>(&mut self, provider: P)
-    where
-        P: SensorProvider + ControlProvider + Clone + 'static,
-    {
-        self.register_sensor_provider(Box::new(provider.clone()));
-        self.register_control_provider(Box::new(provider));
+    pub fn controls(&self) -> Vec<ControlDescriptor> {
+        self.providers.iter().flat_map(|p| p.controls()).collect()
     }
 
-    pub fn all_sensors(&self) -> Vec<SensorDescriptor> {
-        self.sensors.iter().flat_map(|p| p.sensors()).collect()
-    }
-
-    pub fn all_controls(&self) -> Vec<ControlDescriptor> {
-        self.controls.iter().flat_map(|p| p.controls()).collect()
-    }
-
-    pub fn read_sensor(&self, id: &SensorId) -> Result<f64> {
-        let mut last_err = PluginError::SensorNotFound(id.to_string());
-        for p in &self.sensors {
-            match p.read(id) {
-                Ok(v) => return Ok(v),
-                Err(PluginError::SensorNotFound(_)) => continue,
-                Err(e) => last_err = e,
-            }
+    pub fn sample(&self) -> Sample {
+        let mut all = Sample::default();
+        for s in self.providers.iter().map(|p| p.sample()) {
+            all.sensors.extend(s.sensors);
+            all.duties.extend(s.duties);
+            all.errors.extend(s.errors);
         }
-        Err(last_err)
+        all
     }
 
-    pub fn set_duty(&self, id: &ControlId, percent: u8) -> Result<()> {
+    pub fn set_duty(&self, id: &ControlId, percent: u8) -> Result<(), ProviderError> {
         let _gate = self.write_gate.read().unwrap_or_else(|e| e.into_inner());
         if self.released.load(Ordering::SeqCst) {
-            return Err(PluginError::NotWritable(format!(
+            return Err(ProviderError::NotWritable(format!(
                 "{id}: controls were handed back to firmware (shutting down)"
             )));
         }
         let percent = percent.min(100);
-        let mut last_err = PluginError::ControlNotFound(id.to_string());
-        for p in &self.controls {
+        for p in &self.providers {
             match p.set_duty(id, percent) {
-                Ok(()) => return Ok(()),
-                Err(PluginError::ControlNotFound(_)) => continue,
-                Err(e) => last_err = e,
+                Err(ProviderError::ControlNotFound(_)) => continue,
+                done => return done,
             }
         }
-        Err(last_err)
-    }
-
-    pub fn get_duty(&self, id: &ControlId) -> Result<u8> {
-        let mut last_err = PluginError::ControlNotFound(id.to_string());
-        for p in &self.controls {
-            match p.get_duty(id) {
-                Ok(v) => return Ok(v),
-                Err(PluginError::ControlNotFound(_)) => continue,
-                Err(e) => last_err = e,
-            }
-        }
-        Err(last_err)
+        Err(ProviderError::ControlNotFound(id.to_string()))
     }
 
     /// Hand all controls back to firmware auto mode and refuse later writes.
@@ -201,7 +161,7 @@ impl ProviderRegistry {
     }
 
     fn restore_controls(&self) {
-        for p in &self.controls {
+        for p in &self.providers {
             match p.restore_auto() {
                 Ok(()) => tracing::info!(provider = p.name(), "controls handed back to firmware"),
                 Err(e) => tracing::warn!(provider = p.name(), "restore to firmware failed: {e}"),
