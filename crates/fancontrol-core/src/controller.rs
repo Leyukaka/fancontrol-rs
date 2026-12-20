@@ -66,19 +66,17 @@ impl Controller {
         }
     }
 
-    /// Adopt a new configuration. A curve-driven control that has no curve any more
-    /// (set to "None", profile switch, deleted curve) goes back to the BIOS.
+    /// Adopt a new configuration. A control we hold that just lost its curve (set to
+    /// "None", profile switch, deleted curve) goes back to the BIOS, even if a slider
+    /// moved it last.
     pub fn configure(&mut self, cfg: ControlConfig, now: Instant) {
         if cfg.profile.id != self.cfg.profile.id || cfg.writes != self.cfg.writes {
             self.states.clear();
         }
+        let mut orphans: Vec<String> = self.held.keys().cloned().collect();
+        orphans.retain(|id| self.has_curve(id));
         self.cfg = cfg;
-        let orphans: Vec<String> = self
-            .held
-            .iter()
-            .filter(|(id, held)| held.by_curve && !self.has_curve(id))
-            .map(|(id, _)| id.clone())
-            .collect();
+        orphans.retain(|id| !self.has_curve(id));
         for id in orphans {
             self.release(id, now);
         }
@@ -123,7 +121,8 @@ impl Controller {
     /// One control step on a fresh set of temperatures (sensor id → °C).
     pub fn tick(&mut self, temps: &HashMap<String, f64>, now: Instant) -> ControlStepResult {
         self.run_requests(now);
-        if !self.cfg.curves_on && !std::mem::take(&mut self.apply_once) {
+        let once = std::mem::take(&mut self.apply_once);
+        if !self.cfg.curves_on && !once {
             return ControlStepResult::default();
         }
         let step = evaluate_profile_step_at(&self.cfg.profile, temps, &mut self.states, now);
@@ -431,6 +430,33 @@ mod tests {
     }
 
     #[test]
+    fn slider_touched_fan_is_handed_back_when_it_loses_its_curve() {
+        let (mut c, hw, _) = setup(config());
+        let t0 = Instant::now();
+        c.tick(&cpu(50.0), t0);
+        c.set_duty(FAN.into(), 90);
+        c.run_requests(t0);
+        hw.take();
+        c.configure(without_curve(), t0);
+        c.run_requests(t0);
+        assert_eq!(hw.take(), [released()]);
+    }
+
+    #[test]
+    fn apply_once_does_not_outlive_its_tick() {
+        let (mut c, hw, _) = setup(config());
+        let t0 = Instant::now();
+        c.apply_once();
+        c.tick(&cpu(50.0), t0);
+        hw.take();
+        let mut cfg = config();
+        cfg.curves_on = false;
+        c.configure(cfg, t0);
+        c.tick(&cpu(70.0), t0 + secs(1));
+        assert_eq!(hw.take(), []);
+    }
+
+    #[test]
     fn assignment_to_a_missing_curve_hands_back_too() {
         let (mut c, hw, _) = setup(config());
         let t0 = Instant::now();
@@ -476,6 +502,8 @@ mod tests {
         hw.fail(true);
         c.configure(without_curve(), t0);
         c.tick(&cpu(50.0), t0);
+        // Further profile edits do not cut the pause short.
+        c.configure(without_curve(), t0 + secs(1));
         c.tick(&cpu(50.0), t0 + secs(1));
         assert_eq!(hw.take(), [released()]);
         assert!(c.errors().contains_key(FAN));
