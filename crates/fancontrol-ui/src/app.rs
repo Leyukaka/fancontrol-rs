@@ -5,7 +5,7 @@ use crate::activity::{ActivityDeckView, ActivityMode, show_activity_deck};
 use crate::cpu_panel::show_cpu_panel;
 use crate::curve_editor::show_curve_editor;
 use crate::gpu_panel::show_gpu_panel;
-use crate::graph::{GraphSeries, TempHistory, ThermalSignal, show_metric_graph};
+use crate::graph::{GraphSeries, TempHistory, ThermalSignal, show_temp_graph};
 use crate::i18n::{SUPPORTED, display_name_for, resolve_startup_locale};
 use crate::poll::{SharedMap, SharedSnapshot, spawn_poller};
 use crate::registry::{BackendStatus, backend_status, build_registry};
@@ -25,6 +25,7 @@ use fancontrol_metrics::{
     MetricSink, OtlpSink, SqliteMetricsStore, SqliteStoreConfig, default_metrics_db_path,
 };
 use fancontrol_plugins::ProviderRegistry;
+use graph_area::DomainPanel;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -285,7 +286,6 @@ pub fn run_native(options: UiOptions) -> Result<(), UiError> {
         rename_is_control: false,
         histories: HashMap::new(),
         graph_axis_max: None,
-        graph_axis_max_secondary: None,
         metrics_sink,
         pending_export: None,
         otel_sink,
@@ -440,8 +440,6 @@ struct FanApp {
     /// sample). Lives on `FanApp`, not `TempHistory`, since the axis is
     /// shared across every plotted series.
     graph_axis_max: Option<f32>,
-    /// Secondary Y-axis (second unit group: W, %, …).
-    graph_axis_max_secondary: Option<f32>,
     /// Optional local SQLite metrics store (background writer).
     metrics_sink: Option<SqliteMetricsStore>,
     /// CSV export running on the metrics worker: target path + reply channel,
@@ -1416,26 +1414,18 @@ impl eframe::App for FanApp {
         // When Temps/Fans/Controls are all closed, grow graphs into that space.
         let dashboard_open = self.show_temps || self.show_fans || self.show_controls;
         if show_thermal || show_activity || show_gpu || show_cpu {
-            let labels: HashMap<&str, &str> = snap
-                .plottable
-                .iter()
-                .map(|p| (p.id.as_str(), p.label.as_str()))
-                .collect();
-            let units: HashMap<&str, Option<&str>> = snap
-                .plottable
-                .iter()
-                .map(|p| (p.id.as_str(), p.unit.as_deref()))
-                .collect();
-            let kinds: HashMap<&str, SensorKind> = snap
-                .plottable
-                .iter()
-                .map(|p| (p.id.as_str(), p.kind))
-                .collect();
-
+            let panels: Vec<DomainPanel> = [
+                (show_thermal, DomainPanel::Thermal),
+                (show_gpu, DomainPanel::Gpu),
+                (show_cpu, DomainPanel::Cpu),
+            ]
+            .into_iter()
+            .filter_map(|(shown, panel)| shown.then_some(panel))
+            .collect();
+            let top_viz = !panels.is_empty();
             // Compact defaults when the dashboard lists are visible; when they are
             // all closed, fill almost all remaining height so plots are not stuck
             // at ~half the window.
-            let top_viz = show_thermal || show_gpu || show_cpu;
             let default_h = match (top_viz, show_activity) {
                 (true, true) => 420.0,
                 (true, false) => 260.0,
@@ -1474,157 +1464,7 @@ impl eframe::App for FanApp {
                         clamp_ui_height(room, 140.0_f32.min(room), room)
                     };
 
-                    // Ceiling from GPU power.limit and CPU package power limit
-                    // (host.cpu.power.limit / mock.cpu_power_limit), whichever is higher.
-                    let power_ceiling = snap
-                        .gpus
-                        .iter()
-                        .filter_map(|g| g.power_limit_w)
-                        .chain(snap.plottable.iter().filter_map(|p| {
-                            (p.id == "host.cpu.power.limit" || p.id == "mock.cpu_power_limit")
-                                .then_some(p.value)
-                        }))
-                        .filter(|w| w.is_finite() && *w > 1.0)
-                        .fold(None, |acc: Option<f64>, w| {
-                            Some(acc.map(|a| a.max(w)).unwrap_or(w))
-                        })
-                        .map(|w| w as f32);
-
-                    let active_cols =
-                        usize::from(show_thermal) + usize::from(show_gpu) + usize::from(show_cpu);
-                    // Below this per-column width, `ui.columns` no longer clips its content
-                    // to the column rect, so a wide GPU/CPU row visually bleeds into the
-                    // neighboring column (e.g. GPU overlaying Sensors). Stack vertically
-                    // instead of squeezing columns thinner than a metric row can shrink to.
-                    const MIN_DOMAIN_COL_WIDTH: f32 = 180.0;
-                    let too_narrow_for_columns = active_cols > 1
-                        && ui.available_width() / (active_cols as f32) < MIN_DOMAIN_COL_WIDTH;
-
-                    if active_cols > 1 && !too_narrow_for_columns {
-                        ui.columns(active_cols, |cols| {
-                            let mut i = 0;
-                            if show_thermal {
-                                let col_rect = cols[i].max_rect();
-                                cols[i].push_id("thermal_graph_col", |ui| {
-                                    ui.set_clip_rect(col_rect);
-                                    // Equal vertical slot as GPU/CPU columns.
-                                    ui.allocate_ui(egui::vec2(ui.available_width(), row_h), |ui| {
-                                        ui.set_min_height(row_h);
-                                        ui.set_max_height(row_h);
-                                        self.ui_thermal_graph_block(
-                                            ui,
-                                            &labels,
-                                            &units,
-                                            &kinds,
-                                            row_h,
-                                            power_ceiling,
-                                        );
-                                    });
-                                });
-                                i += 1;
-                            }
-                            if show_gpu {
-                                let col_rect = cols[i].max_rect();
-                                cols[i].push_id("gpu_detail_col", |ui| {
-                                    ui.set_clip_rect(col_rect);
-                                    Self::domain_column_slot(ui, row_h, |ui| {
-                                        show_gpu_panel(
-                                            ui,
-                                            &snap.gpus,
-                                            Some(&self.gpu_power_history),
-                                        );
-                                    });
-                                });
-                                i += 1;
-                            }
-                            if show_cpu {
-                                let col_rect = cols[i].max_rect();
-                                cols[i].push_id("cpu_detail_col", |ui| {
-                                    ui.set_clip_rect(col_rect);
-                                    Self::domain_column_slot(ui, row_h, |ui| {
-                                        show_cpu_panel(
-                                            ui,
-                                            &cpu_view,
-                                            Some(&self.cpu_power_history),
-                                        );
-                                    });
-                                });
-                            }
-                        });
-                    } else if active_cols > 1 {
-                        // Too narrow for side-by-side columns: stack the domain panels
-                        // vertically in a scroll area instead of overlaying each other.
-                        egui::ScrollArea::vertical()
-                            .id_salt("domain_stack_scroll")
-                            .max_height(room)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if show_thermal {
-                                    ui.push_id("thermal_graph_col", |ui| {
-                                        ui.allocate_ui(
-                                            egui::vec2(ui.available_width(), row_h),
-                                            |ui| {
-                                                ui.set_min_height(row_h);
-                                                self.ui_thermal_graph_block(
-                                                    ui,
-                                                    &labels,
-                                                    &units,
-                                                    &kinds,
-                                                    row_h,
-                                                    power_ceiling,
-                                                );
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.separator();
-                                }
-                                if show_gpu {
-                                    ui.push_id("gpu_detail_col", |ui| {
-                                        Self::domain_column_slot(ui, row_h, |ui| {
-                                            show_gpu_panel(
-                                                ui,
-                                                &snap.gpus,
-                                                Some(&self.gpu_power_history),
-                                            );
-                                        });
-                                    });
-                                    ui.add_space(6.0);
-                                    ui.separator();
-                                }
-                                if show_cpu {
-                                    ui.push_id("cpu_detail_col", |ui| {
-                                        Self::domain_column_slot(ui, row_h, |ui| {
-                                            show_cpu_panel(
-                                                ui,
-                                                &cpu_view,
-                                                Some(&self.cpu_power_history),
-                                            );
-                                        });
-                                    });
-                                }
-                            });
-                    } else if show_thermal {
-                        ui.allocate_ui(egui::vec2(ui.available_width(), row_h), |ui| {
-                            ui.set_min_height(row_h);
-                            self.ui_thermal_graph_block(
-                                ui,
-                                &labels,
-                                &units,
-                                &kinds,
-                                row_h,
-                                power_ceiling,
-                            );
-                        });
-                    } else if show_gpu {
-                        Self::domain_column_slot(ui, row_h, |ui| {
-                            show_gpu_panel(ui, &snap.gpus, Some(&self.gpu_power_history));
-                        });
-                    } else if show_cpu {
-                        Self::domain_column_slot(ui, row_h, |ui| {
-                            show_cpu_panel(ui, &cpu_view, Some(&self.cpu_power_history));
-                        });
-                    }
+                    self.ui_domain_row(ui, &panels, &snap, &cpu_view, row_h, room);
                 }
 
                 if show_activity {

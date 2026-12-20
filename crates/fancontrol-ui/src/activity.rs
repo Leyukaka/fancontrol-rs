@@ -1,6 +1,7 @@
 //! Activity deck: CPU load sparkline + top processes (CPU / RAM) with filter.
 
 use crate::graph::TempHistory;
+use crate::panel_metrics::load_color;
 use crate::theme;
 use eframe::egui::{self, Color32, RichText, Sense};
 use egui_plot::{Line, Plot};
@@ -21,16 +22,6 @@ pub enum ProcessSort {
     #[default]
     Cpu,
     Ram,
-}
-
-pub fn load_color(pct: f32) -> Color32 {
-    if pct >= 80.0 {
-        Color32::from_rgb(230, 80, 80)
-    } else if pct >= 50.0 {
-        Color32::from_rgb(230, 170, 60)
-    } else {
-        Color32::from_rgb(80, 190, 120)
-    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -78,7 +69,7 @@ pub fn show_activity_deck(ui: &mut egui::Ui, view: ActivityDeckView<'_>) {
         ui.heading(t!("activity.heading").to_string());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(p) = load_pct {
-                let c = theme::accent(ui.visuals(), load_color(p as f32));
+                let c = theme::accent(ui.visuals(), load_color(p as f32 / 100.0));
                 ui.label(
                     RichText::new(format!("{p:.0}%"))
                         .monospace()
@@ -132,7 +123,7 @@ fn show_load_plot(
     }
     // X anchored to last sample (stable grid between samples).
     let points = history.plot_points();
-    let color = load_color(load_pct.unwrap_or(0.0) as f32);
+    let color = load_color(load_pct.unwrap_or(0.0) as f32 / 100.0);
     let line = Line::new("cpu_load", points).color(color).width(2.0);
     let window_mins = f64::from(window_minutes.max(1));
 
@@ -318,7 +309,7 @@ fn show_process_table(
                         // CPU bar + %
                         let cpu_frac = (r.cpu_pct / max_cpu).clamp(0.0, 1.0) as f32;
                         cell(ui, COL_CPU_W, |ui| {
-                            bar_cell(ui, cpu_frac, load_color(r.cpu_pct as f32));
+                            bar_cell(ui, cpu_frac, load_color(r.cpu_pct as f32 / 100.0));
                             ui.monospace(format!("{:.0}%", r.cpu_pct));
                         });
 

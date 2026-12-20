@@ -177,9 +177,7 @@ cpu.power_history: "Power (recent)"
 
 graph.multi_sensor_title: "Selected sensors"
 graph.many_sensors_note: "Many sensors selected, pick fewer in Options for a cleaner legend."
-graph.too_many_units: "More than two units selected; showing the first two unit groups only."
 graph.shader_fallback_note: "Selected style needs a GPU shader backend that isn't available here, showing the classic graph instead."
-graph.shader_temps_only_note: "Shader styles use temperature series only; mixed units use the classic multi-plot."
 
 curve_editor.hysteresis_label: "Hysteresis %{unit}"
 curve_editor.add_point: "+ point"

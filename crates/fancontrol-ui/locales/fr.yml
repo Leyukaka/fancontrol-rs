@@ -197,8 +197,6 @@ options.metrics_export_err: "Échec export CSV"
 options.otel_enabled: "Export OpenTelemetry (OTLP/HTTP)"
 options.otel_endpoint: "Endpoint"
 options.otel_deferred_note: "Envoie des jauges à votre collecteur. Désactivé par défaut. Rien ne quitte ce PC tant que vous n'activez pas l'option."
-graph.too_many_units: "Plus de deux unités sélectionnées ; affichage des deux premiers groupes uniquement."
-graph.shader_temps_only_note: "Les styles shader n'utilisent que les températures ; unités mixtes = graphe classique."
 
 options.launch_on_startup: "Autostart"
 options.launch_on_startup_tooltip: "Démarrer avec Windows : lance fancontrol-rs à la connexion (clé de registre HKCU Run, utilisateur actuel, sans admin)."

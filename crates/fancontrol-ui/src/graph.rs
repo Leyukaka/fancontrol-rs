@@ -134,14 +134,6 @@ pub struct GraphSeries<'a> {
     /// series (index 0) that gets the full glow/fill/head-pulse treatment.
     pub palette_index: usize,
     pub history: &'a TempHistory,
-    /// Unit for dual-axis grouping (`°C`, `W`, `%`, …). Defaults to °C when None.
-    pub unit: Option<&'a str>,
-}
-
-impl GraphSeries<'_> {
-    fn unit_key(&self) -> &str {
-        self.unit.unwrap_or("°C")
-    }
 }
 
 /// Categorical palette for identifying series by color once ≥2 sensors are
@@ -184,92 +176,44 @@ pub fn power_y_max(data_max: f32, power_limit_ceiling: Option<f32>) -> f32 {
     }
 }
 
-/// Draw the multi-sensor graph for 0..N selected sensors in `ui`.
+/// Draw the temperature graph for 0..N selected sensors in `ui`.
 ///
-/// Series are grouped by **unit**. If two units are present (e.g. °C and W),
-/// two stacked plots share the X window (dual-axis style without a third axis).
-/// More than two units: first two unit groups only + a small note.
-///
-/// `axis_max_primary` / `axis_max_secondary` ease Y bounds for the two unit groups.
-/// `power_axis_ceiling` (watts) is typically the GPU `power.limit` when available.
-pub fn show_metric_graph(
+/// `axis_max` eases the Y bound when the rolling window drops a hot sample.
+pub fn show_temp_graph(
     ui: &mut egui::Ui,
     series: &[GraphSeries<'_>],
     window_minutes: u16,
-    axis_max_primary: &mut Option<f32>,
-    axis_max_secondary: &mut Option<f32>,
+    axis_max: &mut Option<f32>,
     plot_height: f32,
-    power_axis_ceiling: Option<f32>,
 ) {
     ui.group(|ui| {
+        let title = match series {
+            [only] => only.label.to_string(),
+            _ => t!("graph.multi_sensor_title").to_string(),
+        };
+        ui.horizontal(|ui| {
+            ui.heading(title);
+            ui.weak(format!("({window_minutes}m)"));
+            if let [only] = series
+                && let Some(t) = only.history.last()
+            {
+                let color = theme::accent(ui.visuals(), temp_color(t));
+                ui.colored_label(color, format!("{t:.1} °C"));
+            }
+        });
+        let dim = ui.visuals().weak_text_color();
         if series.is_empty() {
-            ui.horizontal(|ui| {
-                ui.heading(t!("graph.multi_sensor_title").to_string());
-                ui.weak(format!("({window_minutes}m)"));
-            });
-            let dim = ui.visuals().weak_text_color();
             ui.colored_label(dim, t!("graph.no_sensors_selected").to_string());
             return;
         }
-
-        // Unit order: prefer °C first, then appearance order.
-        let mut unit_order: Vec<&str> = Vec::new();
-        for s in series {
-            let u = s.unit_key();
-            if !unit_order.contains(&u) {
-                unit_order.push(u);
-            }
-        }
-        unit_order.sort_by(|a, b| {
-            let rank = |u: &str| {
-                if u == "°C" || u.eq_ignore_ascii_case("c") {
-                    0
-                } else {
-                    1
-                }
-            };
-            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
-        });
-        let too_many_units = unit_order.len() > 2;
-        if too_many_units {
-            unit_order.truncate(2);
-            ui.small(t!("graph.too_many_units").to_string());
-        }
-
-        if series.len() <= 1 {
-            ui.horizontal(|ui| {
-                ui.heading(series.first().map(|s| s.label).unwrap_or(""));
-                ui.weak(format!("({window_minutes}m)"));
-                if let Some(s) = series.first()
-                    && let Some(t) = s.history.last()
-                {
-                    let u = s.unit_key();
-                    let color = if u == "°C" {
-                        theme::accent(ui.visuals(), temp_color(t))
-                    } else {
-                        series_color(0)
-                    };
-                    ui.colored_label(color, format!("{t:.1} {u}"));
-                }
-            });
-        } else {
-            ui.horizontal(|ui| {
-                ui.heading(t!("graph.multi_sensor_title").to_string());
-                ui.weak(format!("({window_minutes}m)"));
-            });
+        if series.len() > 1 {
             ui.horizontal_wrapped(|ui| {
                 for s in series {
-                    if !unit_order.iter().any(|u| *u == s.unit_key()) {
-                        continue;
-                    }
-                    let color = series_color(s.palette_index);
-                    let u = s.unit_key();
                     let val = s
                         .history
                         .last()
-                        .map(|t| format!("{t:.1} {u}"))
-                        .unwrap_or_else(|| "-".to_string());
-                    ui.label(egui::RichText::new("●").color(color));
+                        .map_or_else(|| "-".to_string(), |t| format!("{t:.1} °C"));
+                    ui.label(egui::RichText::new("●").color(series_color(s.palette_index)));
                     ui.label(egui::RichText::new(format!("{} {val}", s.label)).weak());
                     ui.add_space(10.0);
                 }
@@ -279,109 +223,35 @@ pub fn show_metric_graph(
             }
         }
 
-        let n_plots = unit_order.len().max(1);
         let header = 40.0;
-        let height_each =
-            ((plot_height - header) / n_plots as f32).clamp(70.0, plot_height.max(70.0));
-
-        if series.iter().all(|s| s.history.is_empty()) {
-            ui.allocate_ui(egui::vec2(ui.available_width(), height_each), |ui| {
+        let height = (plot_height - header).max(70.0);
+        let Some(epoch) = series.iter().filter_map(|s| s.history.last_ts()).max() else {
+            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                 ui.centered_and_justified(|ui| {
-                    let dim = ui.visuals().weak_text_color();
                     ui.colored_label(dim, t!("graph.loading").to_string());
                 });
             });
             return;
-        }
-
-        let epoch = series
-            .iter()
-            .filter_map(|s| s.history.last_ts())
-            .max()
-            .unwrap_or_else(Instant::now);
-        let window_mins = f64::from(window_minutes.max(1));
-        let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.5);
-
-        for (plot_i, unit) in unit_order.iter().enumerate() {
-            let group: Vec<&GraphSeries<'_>> =
-                series.iter().filter(|s| s.unit_key() == *unit).collect();
-            if group.is_empty() {
-                continue;
-            }
-            let axis_state = if plot_i == 0 {
-                &mut *axis_max_primary
-            } else {
-                &mut *axis_max_secondary
-            };
-            draw_unit_plot(UnitPlotArgs {
-                ui,
-                group: &group,
-                unit,
-                window_mins,
-                height: height_each,
-                epoch,
-                dt,
-                axis_max: axis_state,
-                plot_index: plot_i,
-                single_series_mode: series.len() <= 1,
-                power_axis_ceiling,
-            });
-        }
+        };
+        draw_temp_plot(ui, series, window_minutes, axis_max, height, epoch);
     });
 }
 
-struct UnitPlotArgs<'a, 'b> {
-    ui: &'a mut egui::Ui,
-    group: &'a [&'b GraphSeries<'b>],
-    unit: &'a str,
-    window_mins: f64,
+fn draw_temp_plot(
+    ui: &mut egui::Ui,
+    series: &[GraphSeries<'_>],
+    window_minutes: u16,
+    axis_max: &mut Option<f32>,
     height: f32,
     epoch: Instant,
-    dt: f32,
-    axis_max: &'a mut Option<f32>,
-    plot_index: usize,
-    single_series_mode: bool,
-    power_axis_ceiling: Option<f32>,
-}
-
-fn draw_unit_plot(args: UnitPlotArgs<'_, '_>) {
-    let UnitPlotArgs {
-        ui,
-        group,
-        unit,
-        window_mins,
-        height,
-        epoch,
-        dt,
-        axis_max,
-        plot_index,
-        single_series_mode,
-        power_axis_ceiling,
-    } = args;
-    let is_temp = unit == "°C" || unit.eq_ignore_ascii_case("c");
-    let is_power = unit == "W" || unit.eq_ignore_ascii_case("w");
-    let (min_y, default_max) = if is_temp {
-        (20.0_f32, 80.0_f32)
-    } else if unit == "%" {
-        (0.0, 100.0)
-    } else if is_power {
-        (0.0, 50.0)
-    } else {
-        (0.0, 10.0)
-    };
-    let data_max = group
+) {
+    const MIN_Y: f32 = 20.0;
+    let target_max = series
         .iter()
         .flat_map(|s| s.history.samples.iter().map(|(_, t)| *t))
-        .fold(default_max * 0.5, f32::max);
-    let target_max = if is_temp {
-        data_max.max(50.0) + 5.0
-    } else if unit == "%" {
-        100.0
-    } else if is_power {
-        power_y_max(data_max, power_axis_ceiling)
-    } else {
-        (data_max * 1.1).max(1.0)
-    };
+        .fold(50.0, f32::max)
+        + 5.0;
+    let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.5);
     let max_y = ease_toward(
         *axis_max.get_or_insert(target_max),
         target_max,
@@ -390,50 +260,42 @@ fn draw_unit_plot(args: UnitPlotArgs<'_, '_>) {
     );
     *axis_max = Some(max_y);
 
-    let unit_owned = unit.to_string();
-    let plot_id = format!("metric_graph_{plot_index}_{unit}");
     let visuals = ui.visuals().clone();
-    Plot::new(plot_id)
+    Plot::new("temp_graph")
         .height(height)
         .allow_drag(false)
         .allow_zoom(false)
         .allow_scroll(false)
         .allow_boxed_zoom(false)
-        .include_x(-window_mins)
+        .include_x(-f64::from(window_minutes.max(1)))
         .include_x(0.0)
-        .include_y(f64::from(min_y))
+        .include_y(f64::from(MIN_Y))
         .include_y(f64::from(max_y))
         .x_axis_formatter(|mark, _range| format!("{:.0}m", mark.value))
-        .y_axis_formatter({
-            let u = unit_owned.clone();
-            move |mark, _range| format!("{:.0}{u}", mark.value)
-        })
-        .label_formatter({
-            let u = unit_owned;
-            move |hover| match hover {
-                egui_plot::HoverPosition::NearDataPoint {
-                    plot_name,
-                    position,
-                    ..
-                } => Some(format!("{plot_name}\n{:.1} {u}", position.y)),
-                egui_plot::HoverPosition::Elsewhere { .. } => None,
-            }
+        .y_axis_formatter(|mark, _range| format!("{:.0}°C", mark.value))
+        .label_formatter(|hover| match hover {
+            egui_plot::HoverPosition::NearDataPoint {
+                plot_name,
+                position,
+                ..
+            } => Some(format!("{plot_name}\n{:.1} °C", position.y)),
+            egui_plot::HoverPosition::Elsewhere { .. } => None,
         })
         .show(ui, |plot_ui| {
-            for s in group {
-                if s.history.is_empty() {
+            for s in series {
+                let Some(last) = s.history.last() else {
                     continue;
-                }
-                let color = if single_series_mode && is_temp {
-                    theme::accent(&visuals, temp_color(s.history.last().unwrap_or(40.0)))
+                };
+                let color = if series.len() == 1 {
+                    theme::accent(&visuals, temp_color(last))
                 } else {
                     series_color(s.palette_index)
                 };
                 let mut line = Line::new(s.label, s.history.plot_points_since(epoch))
                     .color(color)
                     .width(2.0_f32);
-                if s.palette_index == 0 && is_temp {
-                    line = line.fill(min_y);
+                if s.palette_index == 0 {
+                    line = line.fill(MIN_Y);
                 }
                 plot_ui.line(line);
             }

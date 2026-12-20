@@ -1,6 +1,6 @@
 //! Shared metric widgets for GPU and CPU detail panels (aligned layout).
 
-use crate::graph::{TempHistory, power_y_max};
+use crate::graph::{TempHistory, power_y_max, temp_color};
 use crate::theme;
 use eframe::egui::{self, Color32, Frame, Margin, Response, RichText, Stroke};
 use egui_plot::{Line, Plot};
@@ -201,18 +201,7 @@ pub fn power_history_block(
     }
 }
 
-pub fn temp_color(c: f32) -> Color32 {
-    if c < 50.0 {
-        Color32::from_rgb(80, 200, 120)
-    } else if c < 70.0 {
-        Color32::from_rgb(220, 200, 80)
-    } else if c < 85.0 {
-        Color32::from_rgb(230, 140, 60)
-    } else {
-        Color32::from_rgb(230, 80, 80)
-    }
-}
-
+/// `frac` is 0..=1.
 pub fn load_color(frac: f32) -> Color32 {
     if frac < 0.5 {
         Color32::from_rgb(80, 200, 120)
